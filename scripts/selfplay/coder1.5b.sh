@@ -5,7 +5,6 @@ export RAY_memory_monitor_refresh_ms=0
 export RAY_LOGGING_LEVEL=DEBUG
 export HYDRA_FULL_ERROR=1
 export PYTHONPATH="${PYTHONPATH}:$(pwd)/verl"
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 OUTPUT_SEED_PATH=${OUTPUT_SEED_PATH:-data/1.5b_coder_seed_io.jsonl}
 OUTPUT_ERROR_SEED_PATH=${OUTPUT_ERROR_SEED_PATH:-data/1.5b_coder_error_seed_io.jsonl}
