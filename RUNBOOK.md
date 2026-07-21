@@ -1,8 +1,17 @@
 # AZR Novelty-Reward — Runbook
 
-Project: reproduce AZR self-play at small scale (0.5B smoke → 1.5B baseline), then add an
-embedding-based novelty reward to the proposer and sweep λ. Diversity is the intervention,
-transfer (held-out benchmark gains) is the metric.
+Project: reproduce AZR self-play at small scale, then add an embedding-based novelty
+reward to the proposer and sweep λ. Diversity is the intervention, transfer (held-out
+benchmark gains) is the metric.
+
+**Model choice (revised after step-economics analysis, 21 Jul 2026):** 0.5B is the
+primary model for the full baseline + λ sweep, not just the smoke test. Reasoning:
+splitting the mentor's 50–100 A100-hr envelope across 4 arms gives ~115–235 steps/arm
+at 0.5B vs only ~40–85 steps/arm at 1.5B (measured: ~384s/step at 0.5B, extrapolated
+~1000–1150s/step at 1.5B on a single GPU with no tensor parallelism to amortize the
+larger model's memory-bandwidth cost). Too few steps at 1.5B to see a real trained
+signal. 1.5B is reserved for a single confirmation run on the best-performing λ, only
+if budget remains after the 0.5B sweep.
 
 Branch layout: `master` mirrors official LeapLabTHU repo; all our work lives on `novelty-reward`.
 
@@ -17,55 +26,49 @@ Branch layout: `master` mirrors official LeapLabTHU repo; all our work lives on 
 Note: training cannot run on the Mac (CUDA/flash-attn/vLLM are Linux+NVIDIA only).
 Local work = code + config only; every run happens on the pod.
 
-## Phase 1 — RunPod smoke test (~$5, do this before adding full credit)
+## Phase 1 — RunPod smoke test ✅ (0.5B pipeline validated end-to-end 21 Jul 2026)
 
-See [RUNPOD_SETUP.md](RUNPOD_SETUP.md) for the exact connect/setup/launch
-commands and known gotchas — this section is the high-level plan only.
+See [RUNPOD_SETUP.md](RUNPOD_SETUP.md) for the exact connect/setup/launch commands,
+current gotchas, and pod ops — this section is the high-level plan only.
 
-1. RunPod → Secure Cloud → **1× A100 80GB** pod, template "RunPod PyTorch", with a
-   **network volume** (50–100 GB) mounted at `/workspace` (checkpoints must survive pod stop).
-2. On the pod:
-   ```bash
-   cd /workspace
-   git clone https://github.com/LeapLabTHU/Absolute-Zero-Reasoner.git azr && cd azr
-   # then overlay our branch (private repo; push from laptop or use a GitHub PAT):
-   git remote add mine https://<PAT>@github.com/Afras99/azr-novelty-reward.git
-   git fetch mine novelty-reward && git checkout novelty-reward
-   conda env create -f azr_env.yml && conda activate azr
-   pip install -r flashattn_requirements.txt
-   python -m absolute_zero_reasoner.data_construction.process_code_reasoning_data
-   wandb login   # use your W&B API key
-   ```
-3. Smoke run (0.5B, a few self-play iterations):
-   ```bash
-   bash scripts/selfplay/coder0.5b.sh trainer.total_epochs=1
-   ```
-   Success = self-play loop iterates, W&B logs appear, checkpoint written under `/workspace`.
-   Watch GPU memory (`nvidia-smi`) — if far below 80GB, raise
-   `actor_rollout_ref.rollout.gpu_memory_utilization` later for speed.
-4. Stop the pod when done. Only after this passes, add the remaining credit.
+Network volume: **75GB** (grown from 50GB after a checkpoint-save failure caused by
+running out of volume space — see RUNPOD_SETUP.md Gotcha for the postmortem).
+`actor_rollout_ref.rollout.gpu_memory_utilization` raised 0.4 → 0.65 in both scripts
+(0.5B/1.5B leave most of an 80GB card idle at 0.4; needs one empirical confirm-no-OOM
+pass before trusting it on a long run).
 
-## Phase 2 — 1.5B baseline (λ=0)
+## Phase 2 — 0.5B baseline (λ=0)
 
 ```bash
-bash scripts/selfplay/coder1.5b.sh
+bash scripts/selfplay/coder0.5b.sh trainer.total_epochs=<N>
 ```
 - This IS the control run. Intrinsic rewards all disabled = pure learnability proposer.
-- The instrumentation (Phase 0) must be merged first — the collapse of the task
+- The instrumentation (below) must be merged first — the collapse of the task
   distribution over training is Figure 1 of the paper.
+- **Pick an explicit step target, don't default to `total_epochs=30`** (a leftover
+  from the 3B/paper script that would blow the entire budget on one arm). One
+  `epoch` in this dataloader = 32 steps; target ~150–200 steps/arm as a starting
+  point (`total_epochs≈5–6`), revise once real reward-curve data comes in.
 
 ## Phase 3 — λ sweep
 
 Same script + novelty overrides, e.g.:
 ```bash
-bash scripts/selfplay/coder1.5b.sh \
+bash scripts/selfplay/coder0.5b.sh \
   azr.reward.generation_reward_config.novelty_reward.enabled=True \
   azr.reward.generation_reward_config.novelty_reward.coef=0.25 \
   azr.reward.generation_reward_config.novelty_reward.max=0.5 \
-  trainer.experiment_name='azr_coder1.5b_novelty_l025'
+  trainer.experiment_name='azr_coder0.5b_novelty_l025'
 ```
 Arms: λ ∈ {0 (done in Phase 2), 0.25, 0.5}; optional 4th arm: authors' disabled
-`mean_edit_distance_reward` as a surface-novelty baseline.
+`mean_edit_distance_reward` as a surface-novelty baseline. Same step count as Phase 2
+for a fair comparison across arms.
+
+## Phase 3b — 1.5B confirmation (optional, stretch goal)
+
+Only if budget remains after Phase 3: rerun the best-performing λ from Phase 3 at
+1.5B (`coder1.5b.sh`) for the same step count, to check the effect holds at larger
+scale. Not required for the core result.
 
 ## Phase 4 — Evaluation
 
@@ -73,15 +76,21 @@ Arms: λ ∈ {0 (done in Phase 2), 0.25, 0.5}; optional 4th arm: authors' disabl
 - Held-out: HumanEval+/MBPP+ via `evaluation/code_eval`, math via `evaluation/math_eval`.
 - Headline number: (held-out gain) vs (in-distribution gain) gap, per λ.
 
-## Budget (mentor envelope: $100–200, A100 80GB ~$1.6–1.9/hr)
+## Budget (mentor envelope: $100–200, A100 80GB ~$1.4–1.5/hr, 0.5B ≈ 384s/step measured)
 
-| Item | Hours | ~Cost |
-|---|---|---|
-| Smoke test (0.5B) | 2–3 | $5 |
-| 1.5B baseline λ=0 | 15–20 | $30–38 |
-| λ=0.25, λ=0.5 runs | 30–40 | $55–75 |
-| Evals + margin/reruns | 10–15 | $20–30 |
-| **Total** | **~60–80** | **~$110–150** |
+| Item | Steps/arm | Hours | ~Cost |
+|---|---|---|---|
+| Smoke test (0.5B) | done | ~1 (incl. debugging) | ~$5 |
+| 0.5B baseline λ=0 | ~175 | ~19 | ~$27 |
+| λ=0.25, λ=0.5 runs (2 arms) | ~175 each | ~37 | ~$54 |
+| Optional surface-novelty arm | ~175 | ~19 | ~$27 |
+| Evals + margin/reruns | — | ~10 | ~$15 |
+| 1.5B confirmation (Phase 3b, optional) | ~175 | ~48 | ~$70 |
+| **Total (4 arms + evals, no 1.5B)** | | **~85** | **~$123** |
+| **Total (+ 1.5B confirmation)** | | **~133** | **~$193** |
+
+Step time assumes the `gpu_memory_utilization=0.65` bump holds up — if it delivers a
+real speedup, revise these down. Numbers will firm up once Phase 2 actually runs.
 
 ## Ops rules
 
