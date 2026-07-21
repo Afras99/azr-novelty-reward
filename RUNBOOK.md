@@ -19,6 +19,9 @@ Local work = code + config only; every run happens on the pod.
 
 ## Phase 1 — RunPod smoke test (~$5, do this before adding full credit)
 
+See [RUNPOD_SETUP.md](RUNPOD_SETUP.md) for the exact connect/setup/launch
+commands and known gotchas — this section is the high-level plan only.
+
 1. RunPod → Secure Cloud → **1× A100 80GB** pod, template "RunPod PyTorch", with a
    **network volume** (50–100 GB) mounted at `/workspace` (checkpoints must survive pod stop).
 2. On the pod:
