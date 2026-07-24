@@ -26,16 +26,33 @@ Branch layout: `master` mirrors official LeapLabTHU repo; all our work lives on 
 Note: training cannot run on the Mac (CUDA/flash-attn/vLLM are Linux+NVIDIA only).
 Local work = code + config only; every run happens on the pod.
 
-## Phase 1 — RunPod smoke test ✅ (0.5B pipeline validated end-to-end 21 Jul 2026)
+## Phase 1 — RunPod smoke test ✅ (0.5B pipeline validated end-to-end, 21–24 Jul 2026)
 
 See [RUNPOD_SETUP.md](RUNPOD_SETUP.md) for the exact connect/setup/launch commands,
-current gotchas, and pod ops — this section is the high-level plan only.
+current gotchas, and pod ops. See [CHANGELOG.md](CHANGELOG.md) for the full incident
+history (OOM fixes, wandb bugs, disk-space corruption, GPU-unavailable recovery) —
+this section is the high-level status only.
 
-Network volume: **75GB** (grown from 50GB after a checkpoint-save failure caused by
-running out of volume space — see RUNPOD_SETUP.md Gotcha for the postmortem).
+Network volume: **70GB** (grown from an auto-created 50GB after the original pod's
+GPU hardware became unavailable and a new pod was deployed — see CHANGELOG.md
+"Pod GPU unavailable → recovery"). Originally grown from 50GB→75GB target on the
+*first* volume after a checkpoint-save failure caused by running out of space; the
+current volume is a different one (`strong_lime_opossum_volume`, resized to 70GB)
+since the original pod's hardware was reclaimed by RunPod.
+
 `actor_rollout_ref.rollout.gpu_memory_utilization` raised 0.4 → 0.65 in both scripts
-(0.5B/1.5B leave most of an 80GB card idle at 0.4; needs one empirical confirm-no-OOM
-pass before trusting it on a long run).
+(0.5B/1.5B leave most of an 80GB card idle at 0.4). **Confirmed safe end-to-end** as
+of the live run below — this was the main open risk (eval codepath + offloaded
+optimizer + raised vLLM memory utilization, all three together, had never been
+exercised in the same step) and it passed cleanly at step 10 (checkpoint save +
+validation both completed, real `val/test_score/*` numbers logged, run continued to
+step 11+ without error).
+
+**Current live run (24 Jul 2026):** wandb run `v8qakieb`
+(`research_07/azr`, exp name `azr_coder0.5b_baseline`), `total_epochs=1` (32-step
+smoke run), started 2026-07-24T12:01:17Z, ~370–420s/step (matches the ~384s/step
+estimate used for the budget table below). Monitored via the wandb API from the Mac
+(`.venv` + `WANDB_API_KEY`) rather than pasting pod logs back and forth.
 
 ## Phase 2 — 0.5B baseline (λ=0)
 
