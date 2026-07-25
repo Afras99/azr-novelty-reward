@@ -61,7 +61,7 @@ python -m absolute_zero_reasoner.main_azr_ppo \
     trainer.remove_previous_ckpt_in_save=True \
     trainer.del_local_ckpt_after_load=True \
     trainer.test_freq=10 \
-    +trainer.val_before_train=False \
+    +trainer.val_before_train=True \
     reward_fn.extraction_type=answer_conditional \
     reward_fn.math_metric=math_verify \
     trainer.log_val_generations=0 \

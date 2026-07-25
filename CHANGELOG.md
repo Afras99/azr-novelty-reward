@@ -8,6 +8,125 @@ Most recent first. For the current high-level project status see
 
 ---
 
+## 2026-07-26 — Proposer task-diversity instrumentation built, 4 bugs caught pre-launch
+
+**What:** implemented the proposer task-distribution instrumentation from the RUNBOOK
+Phase 0 checklist — mentor's "Figure 1" ask, needed before the real 200-step baseline
+launch (see RUNBOOK.md Phase 1/2). New file
+`absolute_zero_reasoner/utils/diversity.py`, wired into `azr_ray_trainer.py` right next
+to the existing `num_valid_programs` logging so it flows through the same
+`logger.log()` call — new W&B metric groups `{gen_code_i,gen_code_o,gen_code_e,gen_code_f}/diversity/*`,
+7 fields each (`n_evaluated` + 6 metrics: `distinct_3`, `self_bleu_3`,
+`ast_bigram_entropy`, `tfidf_mean_pairwise_distance`, `vendi_score_tfidf`,
+`top_topic_rate`). Purely additive/read-only — new namespaced keys only, no existing
+metric, reward, or training-dynamics code touched.
+
+**Process note:** before this went anywhere near the pod, three independent review
+agents (fresh context, no knowledge of each other or of the implementation reasoning)
+were run against the finished module from different angles — ML/math correctness,
+production-safety, and adversarial bug-hunting. All three actually executed code
+against the module rather than just reading it. This caught 4 real bugs that had
+already passed my own initial testing:
+
+- **`ast_bigram_entropy` gave a backwards signal.** Pooling all AST bigrams across the
+  batch into one Counter before normalizing means Shannon entropy is invariant to
+  uniformly rescaling counts — duplicating a snippet any number of times left the value
+  completely unchanged, and it actually *rose* on a simulated collapse sweep. Fixed by
+  computing entropy over the distribution of per-snippet structural fingerprints
+  instead (exact duplicates now correctly collapse to one fingerprint, dropping entropy).
+- **Tokenizer fallback was dead code.** `pytokenize.TokenizeError` doesn't exist (real
+  name is `tokenize.TokenError`) — every tokenizer failure raised a fresh
+  `AttributeError` instead of falling back to `.split()`, silently dropping `distinct_3`
+  and `self_bleu_3` for the whole batch on any malformed/truncated snippet (a plausible
+  real occurrence with LLM-generated code cut off at a token limit).
+- **`self_bleu` clipped against the sum of all references instead of the max of any
+  single one** (the correct modified-precision definition) — inflated apparent
+  redundancy for ordinary shared syntax at realistic batch sizes.
+- **`vendi_score`/`mean_pairwise_distance` inverted on near-empty snippets** — char
+  3-5gram TF-IDF gives an all-zero vector for anything under 3 characters, and
+  `cosine_similarity` of a zero vector against itself is 0 not 1, breaking the
+  diagonal-is-1 assumption both metrics depend on. A proposer degenerating into
+  near-empty garbage would have read as *maximally diverse* instead of degenerate.
+
+All 4 fixed and covered by targeted regression tests proving the specific failure mode
+is gone (not just "it runs"), plus the original directional sanity checks re-verified
+at the real production batch size (`data.train_batch_size=64`). A 5th, lower-severity
+finding (no internal cap, so worst-case cost depended on `train_batch_size` staying
+small) was also fixed with an internal `_MAX_SNIPPETS`/`_MAX_TOKENS_PER_SNIPPET` cap so
+the module's safety doesn't depend on an invariant living in a different file.
+
+**Lesson:** independent adversarial review — fresh context, actually running code
+rather than reading it, different angles per reviewer — caught bugs across all three
+angles that one person's own testing had missed. Worth doing before any new
+metric/reward code touches a real multi-hour paid training run, not just this one.
+
+---
+
+## 2026-07-26 — Milestone checkpoints + step-0 eval (remaining mentor pre-baseline asks)
+
+**What:** the other two items from the mentor's pre-baseline checklist (diversity
+instrumentation, previous entry, was #1).
+
+- **Milestone checkpoints** (`_save_milestone_checkpoint` in `azr_ray_trainer.py`,
+  called from `_save_checkpoint`): every 50 steps, copies the checkpoint into a
+  permanent `global_step_N_copy/` directory on the same network volume (`_copy` suffix
+  convention already present in `absolute_zero_reasoner/utils/convert2hf.py`).
+  Deliberately does NOT touch `remove_previous_ckpt_in_save` (stays `True`, still needed
+  for `resume_mode=auto` crash recovery) — this is a separate, additive mechanism.
+  Never auto-deletes a milestone (plan is to manually archive all of them to local
+  storage once a run finishes); instead tracks the real cumulative size of milestone
+  copies and warns past a conservative 25GB estimate — deliberately not via
+  `shutil.disk_usage`/`df`, which the 2026-07-21 disk-space entry below already
+  documents as unreliable on this network-volume setup.
+
+- **Step-0 eval**: `trainer.val_before_train` was explicitly `False` in both
+  `coder0.5b.sh` and `coder1.5b.sh` (overriding the trainer's own default of `True`).
+  Flipped both to `True` so `_validate()` runs once against the held-out set before any
+  training step, logged at `step=0` — the base-model number to measure all later gains
+  against.
+
+**Process note — same 3-angle independent review as the diversity instrumentation,
+this time on the milestone-checkpoint code and the `val_before_train` flip:**
+
+- **Correctness reviewer** confirmed the directory-naming/timing logic is sound (no
+  off-by-one between `self.global_steps` and the checkpoint directory verl actually
+  creates), but flagged — and a second, independent **adversarial reviewer actually
+  reproduced with a real disk-full test** (a 5MB HFS+ volume via `hdiutil`) — a real bug:
+  `shutil.copytree` is not atomic, and the original code's `dst.exists()` check couldn't
+  tell a complete copy from a partial/corrupted one. An interrupted copy (disk-full,
+  network blip, OOM-kill — all three have precedent in this project's own history, see
+  entries below) left a corrupted directory that looked like a valid milestone forever
+  after, discoverable only when someone tried to load it, possibly much later. The same
+  adversarial pass also found a subtler variant with no exception at all: a source file
+  rewritten mid-copy produced a silently torn destination file logged as a clean
+  "success."
+  - **Fixed**: copy to a `.tmp` name, verify the copy's total size/file-count exactly
+    matches the source, and only then atomically rename to the final `_copy` name. A
+    failure now leaves nothing at the final name (obviously missing, safe to notice and
+    retry) instead of a silently corrupt one. Verified with a regression suite that
+    reproduces the exact failure modes found (simulated mid-copy `OSError`, a torn/
+    truncated file) and confirms no artifact survives at the final name either way, plus
+    re-confirms the original no-op/idempotency/multi-milestone-accumulation behavior
+    still holds.
+  - Also fixed on the same pass: exception logging now includes a full traceback (was
+    just `str(e)`); a one-time warning if `interval=50` isn't a multiple of
+    `trainer.save_freq` (previously milestones could silently never fire with no
+    indication at all if that config relationship ever broke); and a boundary
+    off-by-one in the headroom-warning comparison (`>` → `>=`).
+
+- A third reviewer verified the `val_before_train` flip specifically for the
+  crash-resume scenario, since that's this project's realistic failure mode (see
+  CHANGELOG history below): confirmed `self.global_steps` is restored from the
+  checkpoint *before* the `val_before_train` gate is checked, so the step-0 eval
+  correctly does not re-fire (and can't waste GPU-hours or corrupt wandb history) on a
+  resumed run. No bug found in this specific change. It did surface one unrelated,
+  pre-existing issue worth knowing: both scripts hardcode `trainer.wandb_run_id=null`,
+  so wandb mints a brand-new run on every crash-resume rather than continuing the same
+  one — out of scope for this change, not something introduced here, but it means a
+  crash mid-baseline would fragment the training curve across multiple wandb runs.
+
+---
+
 ## 2026-07-24 — wandb Api() AttributeError from unactivated conda env
 
 **Symptom:** `AttributeError: module 'wandb' has no attribute 'Api'` when verifying

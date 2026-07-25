@@ -20,7 +20,13 @@ Branch layout: `master` mirrors official LeapLabTHU repo; all our work lives on 
 - [x] Private mirror on GitHub (`Afras99/azr-novelty-reward`), `upstream` = official repo
 - [x] `scripts/selfplay/coder0.5b.sh` — single-GPU smoke-test config (Qwen2.5-Coder-0.5B)
 - [x] `scripts/selfplay/coder1.5b.sh` — single-GPU baseline config (Qwen2.5-Coder-1.5B)
-- [ ] Proposer task-distribution instrumentation (log proposed tasks + diversity metrics to W&B)
+- [x] Proposer task-distribution instrumentation (log proposed tasks + diversity metrics
+  to W&B) — implemented in `absolute_zero_reasoner/utils/diversity.py`, 6 metrics across
+  lexical/structural/semantic-proxy axes, logged per problem type under
+  `{problem_type}/diversity/*`. Built, adversarially reviewed (3 independent agents
+  caught 4 real bugs pre-launch), and regression-tested at production batch size — see
+  CHANGELOG.md 2026-07-26 entry for the full bug list and fixes. Not yet verified on an
+  actual pod run (only tested standalone against synthetic data so far).
 - [ ] Novelty reward (`novelty_reward` config block + embedding distance vs replay buffer)
 
 Note: training cannot run on the Mac (CUDA/flash-attn/vLLM are Linux+NVIDIA only).
@@ -60,8 +66,10 @@ estimate used for the budget table below). Monitored via the wandb API from the 
 bash scripts/selfplay/coder0.5b.sh trainer.total_epochs=<N>
 ```
 - This IS the control run. Intrinsic rewards all disabled = pure learnability proposer.
-- The instrumentation (below) must be merged first — the collapse of the task
-  distribution over training is Figure 1 of the paper.
+- Diversity instrumentation is now merged (see Phase 0 checklist above) — the collapse
+  of the task distribution over training is Figure 1 of the paper. Still needs one real
+  pod run to confirm the metrics behave sensibly on live proposer output (only tested
+  against synthetic snippets so far) before trusting this baseline's Figure 1 data.
 - **Pick an explicit step target, don't default to `total_epochs=30`** (a leftover
   from the 3B/paper script that would blow the entire budget on one arm). One
   `epoch` in this dataloader = 32 steps; target ~150–200 steps/arm as a starting

@@ -10,6 +10,8 @@ import gc
 import os
 import pickle
 import ast
+import shutil
+import traceback
 
 import ray
 import torch
@@ -30,6 +32,7 @@ from verl.trainer.ppo.metric_utils import _compute_response_info
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto, DataProto
 
 from absolute_zero_reasoner.utils.tracking import ReasonRLTracking
+from absolute_zero_reasoner.utils.diversity import evaluate_diversity
 from absolute_zero_reasoner.data_construction.constructor import get_gen_code_io_data, get_pred_code_io_data
 from absolute_zero_reasoner.trainer.ppo.reason_rl_ray_trainer import ReasonRLRayPPOTrainer
 from absolute_zero_reasoner.utils.dataset.rl_dataset import RLHFDataset
@@ -1014,6 +1017,13 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                         dataset_key, self.global_steps, self._past_epoch_window
                     )
                 )
+                if valid_programs:
+                    try:
+                        snippets = [p.get('snippet') or '' for p in valid_programs]
+                        for name, value in evaluate_diversity(snippets).items():
+                            train_metrics[f'{problem_type}/diversity/{name}'] = value
+                    except Exception as e:
+                        PrettyPrinter.status("DIVERSITY", f"Diversity metrics failed for {problem_type}: {e}", "warning")
             metrics.update(train_metrics)
             batch.batch['token_level_scores'] = reward_tensor
 
@@ -2035,6 +2045,123 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         # save datasets
         self._save_datasets(Path(self.config.trainer.default_local_dir) / 'datasets')
         PrettyPrinter.status("SAVE", f"Saved checkpoint to {self.config.trainer.default_local_dir}", "success")
+        try:
+            self._save_milestone_checkpoint()
+        except Exception:
+            PrettyPrinter.status("MILESTONE", f"Milestone checkpoint step failed:\n{traceback.format_exc()}", "warning")
+
+    @staticmethod
+    def _dir_size_and_count(path):
+        total_size, total_files = 0, 0
+        for f in path.rglob('*'):
+            if f.is_file():
+                total_size += f.stat().st_size
+                total_files += 1
+        return total_size, total_files
+
+    def _save_milestone_checkpoint(self, interval=50, reserved_headroom_bytes=25 * 1024 ** 3):
+        """Preserve a permanent copy of the checkpoint every `interval` steps, in addition
+        to the rolling latest-only checkpoint verl already manages via
+        trainer.remove_previous_ckpt_in_save=True. The rolling checkpoint gets deleted the
+        next time a save happens (~10 steps later); milestone copies are never touched
+        again by this trainer, so they survive for transfer-vs-time plots and later evals.
+
+        Uses the `_copy` suffix convention already present elsewhere in this repo (see
+        absolute_zero_reasoner/utils/convert2hf.py's global_step_160_copy example).
+
+        Copies to a temp name first, verifies the copy's size/file-count matches the
+        source, and only then atomically renames to the final `_copy` name -- an earlier
+        version copied directly to the final name and used `dst.exists()` as the sole
+        "did this succeed" check, which independent adversarial testing proved wrong via
+        a real disk-full reproduction: shutil.copytree is not atomic, so any interruption
+        (disk-full -- this exact volume has a documented history of exactly that, see
+        CHANGELOG.md's 2026-07-21 disk-space entry; a network blip -- also documented,
+        see the same CHANGELOG's "Network is unreachable" incident; OOM-kill; job
+        preemption) left a partial, corrupted directory that `dst.exists()` treated as a
+        complete, trustworthy milestone forever after, with no way to detect or retry it
+        later. Renaming only after a verified-complete copy means a failure leaves NOTHING
+        at the final name (obviously missing, safe to notice and retry) instead of a
+        silently corrupt one (indistinguishable from a good one until someone tries to
+        load it, possibly much later).
+
+        The size/file-count check also catches (though does not perfectly guard against
+        every case of) a source file being actively rewritten during the copy -- also
+        reproduced in adversarial testing, where shutil.copytree raised no exception at
+        all despite copying a truncated file. This trainer's own checkpoint-save flow
+        completes fully (synchronously) before this method ever runs, so this scenario
+        isn't expected in normal operation here, but the check is cheap insurance against
+        that assumption being wrong.
+
+        Never auto-deletes an existing milestone: the plan is to manually archive all
+        milestones to local storage once the full run completes, so silently evicting one
+        mid-run would work against that. Instead this only WARNS if the running total looks
+        likely to exceed reserved_headroom_bytes, a conservative MANUALLY-SUPPLIED estimate
+        of real remaining space -- NOT something measured via shutil.disk_usage/df, which
+        this project's own CHANGELOG (2026-07-21 disk-space entry) documents as unreliable
+        on this network-volume setup: it reports the shared cluster filesystem's total
+        capacity, not this volume's actual billed quota, and trusting it caused the original
+        step-10 disk-space corruption incident. Adjust reserved_headroom_bytes once real
+        checkpoint size and actual remaining volume headroom are confirmed.
+
+        `interval` silently depends on it dividing evenly into trainer.save_freq's
+        multiples (this method only ever runs when a checkpoint save already happened,
+        which is gated on trainer.save_freq elsewhere) -- logs a one-time warning if that
+        invariant doesn't hold, since otherwise a milestone could silently never fire with
+        no indication anywhere.
+        """
+        save_freq = self.config.trainer.get('save_freq', 0)
+        if save_freq and interval % save_freq != 0 and not getattr(self, '_milestone_interval_warned', False):
+            self._milestone_interval_warned = True
+            PrettyPrinter.status(
+                "MILESTONE",
+                f"interval={interval} is not a multiple of trainer.save_freq={save_freq} -- "
+                f"some milestones may silently never fire since this only runs on steps "
+                f"where a checkpoint save already happened.",
+                "warning",
+            )
+        if interval <= 0 or self.global_steps % interval != 0:
+            return
+        default_local_dir = Path(self.config.trainer.default_local_dir)
+        src = default_local_dir / f'global_step_{self.global_steps}'
+        if not src.exists():
+            PrettyPrinter.status("MILESTONE", f"Expected checkpoint dir {src} not found, skipping milestone copy", "warning")
+            return
+        dst = default_local_dir / f'global_step_{self.global_steps}_copy'
+        if dst.exists():
+            PrettyPrinter.status("MILESTONE", f"{dst} already exists, skipping (already saved)", "info")
+            return
+        tmp_dst = default_local_dir / f'global_step_{self.global_steps}_copy.tmp'
+        if tmp_dst.exists():
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+        try:
+            shutil.copytree(src, tmp_dst)
+            src_size, src_files = self._dir_size_and_count(src)
+            copy_size, copy_files = self._dir_size_and_count(tmp_dst)
+            if copy_size != src_size or copy_files != src_files:
+                raise RuntimeError(
+                    f"milestone copy verification failed: source has {src_files} files/"
+                    f"{src_size} bytes, copy has {copy_files} files/{copy_size} bytes"
+                )
+            tmp_dst.rename(dst)
+        except Exception:
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+            raise
+        existing_milestones = [p for p in default_local_dir.glob('global_step_*_copy') if p.is_dir()]
+        total_milestone_bytes = sum(self._dir_size_and_count(p)[0] for p in existing_milestones)
+        PrettyPrinter.status(
+            "MILESTONE",
+            f"Saved milestone checkpoint to {dst} ({copy_size / 1024 ** 3:.2f} GB); "
+            f"{len(existing_milestones)} milestones on disk totaling {total_milestone_bytes / 1024 ** 3:.2f} GB",
+            "success",
+        )
+        if total_milestone_bytes >= reserved_headroom_bytes:
+            PrettyPrinter.status(
+                "MILESTONE",
+                f"WARNING: milestone checkpoints now total {total_milestone_bytes / 1024 ** 3:.2f} GB, "
+                f"exceeding the {reserved_headroom_bytes / 1024 ** 3:.2f} GB headroom estimate. "
+                f"Consider archiving an older milestone to local storage and deleting it from the volume.",
+                "warning",
+            )
 
     def _load_checkpoint(self):
         super()._load_checkpoint()
