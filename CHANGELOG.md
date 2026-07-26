@@ -127,6 +127,56 @@ this time on the milestone-checkpoint code and the `val_before_train` flip:**
 
 ---
 
+## 2026-07-26 — Second independent review round (post-commit) on the same 3 changes
+
+**What:** after committing the diversity instrumentation + milestone checkpoints +
+step-0 eval (previous two entries), ran a SECOND round of fully independent review —
+2 more fresh-context agents (correctness, adversarial), no memory of the first round's
+findings, given only the committed diff (`ed0a9f3`) and told to verify everything by
+executing code, not trust the commit message. Goal: confirm the previous fixes
+actually hold under real conditions, not just in the fixer's own tests.
+
+**Result: no new critical bugs.** Both the atomic-rename guarantee and the resume-safety
+of `val_before_train` were re-confirmed under genuinely real conditions this round (a
+real `hdiutil`-backed disk-full test, a real injected `rename()` failure, a real
+two-OS-process concurrent race) — all held up as claimed.
+
+Two new, smaller findings led to two more fixes:
+
+- **A genuine two-process race on the same milestone step**, reproduced with two real
+  processes hitting `global_step_200` simultaneously: with the (at-the-time) fixed
+  `.tmp` name, one process's in-flight copy got `rmtree`'d out from under it by the
+  other's cleanup, and both attempts failed (cleanly — no corruption, but a missed
+  milestone logged only as an easy-to-miss warning). **Fixed** by making the temp name
+  unique per call (`.tmp.{pid}.{uuid}`) — but a follow-up test then found this only
+  moved the race, not removed it: both processes can still independently complete their
+  own copy and both reach the final `rename()`, where the loser fails because POSIX
+  rename can't replace an already-populated directory (still safe — one copy always
+  lands — but surfaces as a confusing "failure" on the losing side). **Fixed again** by
+  catching that specific rename failure and checking whether `dst` now exists — if so,
+  another attempt already won this milestone in the meantime, so clean up and log an
+  info-level no-op instead of propagating an error. Re-tested with the same
+  two-real-process race: both processes now return cleanly, one via an actual save, one
+  via the graceful no-op.
+- **`top_topic_rate` is a noticeably weaker discriminator than the other 5 metrics**,
+  especially near its own documented n=16 floor — confirmed correct in direction across
+  every trial, just less sensitive. Since this metric runs on the filtered
+  `valid_programs` subset per problem type (not the full `train_batch_size=64`), real
+  per-call `n` may often land under that floor in practice. Not a bug (the floor's
+  "can't tell yet" behavior is intentional), just an expectation to set: treat this as
+  the weakest of the six signals, lean on the other five.
+- Also fixed on this pass: the diversity-metrics failure log at the trainer call site
+  now includes a full traceback (was `str(e)` only, inconsistent with the
+  milestone-checkpoint code's logging).
+
+**Lesson:** a second, independent review round on already-fixed code — with reviewers
+that had zero knowledge of what the first round found — caught a real regression in the
+FIX itself (the unique-tmp-name change eliminating one race while silently leaving a
+narrower one), not just new issues in the original code. Fixing a bug found by adversarial
+review doesn't mean the fix itself doesn't need the same scrutiny.
+
+---
+
 ## 2026-07-24 — wandb Api() AttributeError from unactivated conda env
 
 **Symptom:** `AttributeError: module 'wandb' has no attribute 'Api'` when verifying

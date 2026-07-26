@@ -1022,8 +1022,8 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                         snippets = [p.get('snippet') or '' for p in valid_programs]
                         for name, value in evaluate_diversity(snippets).items():
                             train_metrics[f'{problem_type}/diversity/{name}'] = value
-                    except Exception as e:
-                        PrettyPrinter.status("DIVERSITY", f"Diversity metrics failed for {problem_type}: {e}", "warning")
+                    except Exception:
+                        PrettyPrinter.status("DIVERSITY", f"Diversity metrics failed for {problem_type}:\n{traceback.format_exc()}", "warning")
             metrics.update(train_metrics)
             batch.batch['token_level_scores'] = reward_tensor
 
@@ -2130,9 +2130,19 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         if dst.exists():
             PrettyPrinter.status("MILESTONE", f"{dst} already exists, skipping (already saved)", "info")
             return
-        tmp_dst = default_local_dir / f'global_step_{self.global_steps}_copy.tmp'
-        if tmp_dst.exists():
-            shutil.rmtree(tmp_dst, ignore_errors=True)
+        # unique per-call temp name (not a fixed one): adversarial testing showed two
+        # concurrent invocations for the same step could otherwise race on a shared
+        # `.tmp` path (one process's copy getting rmtree'd out from under it by the
+        # other's cleanup). A unique name avoids THAT collision, but testing then found
+        # a second, narrower one: both processes can still independently copy and both
+        # reach `rename()`, where the loser fails because POSIX rename can't replace an
+        # already-populated directory. That's still safe (one copy always lands, no
+        # corruption), but it doesn't have anything to do with the current call's own
+        # copy result. So an unhandled rename failure is a genuine unexpected error;
+        # a rename failure where `dst` already exists is just another process/attempt
+        # having won this same milestone in the meantime -- treated as the equivalent
+        # of the earlier `dst.exists()` no-op, not a failure.
+        tmp_dst = default_local_dir / f'global_step_{self.global_steps}_copy.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}'
         try:
             shutil.copytree(src, tmp_dst)
             src_size, src_files = self._dir_size_and_count(src)
@@ -2142,7 +2152,16 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                     f"milestone copy verification failed: source has {src_files} files/"
                     f"{src_size} bytes, copy has {copy_files} files/{copy_size} bytes"
                 )
-            tmp_dst.rename(dst)
+            try:
+                tmp_dst.rename(dst)
+            except OSError:
+                if dst.exists():
+                    shutil.rmtree(tmp_dst, ignore_errors=True)
+                    PrettyPrinter.status(
+                        "MILESTONE", f"{dst} was saved by another process/attempt in the meantime, skipping", "info",
+                    )
+                    return
+                raise
         except Exception:
             shutil.rmtree(tmp_dst, ignore_errors=True)
             raise
