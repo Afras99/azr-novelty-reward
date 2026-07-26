@@ -12,17 +12,19 @@ developer's machine over SSH. See "Getting the code onto the pod" below.
 
 - Personal GitHub SSH key at `~/.ssh/id_ed25519_personal`, added to RunPod
   (Settings → SSH Public Keys) and to GitHub (Afras99 account).
-- A RunPod **Network Volume** created (50GB, named `azr`) in a datacenter that
-  stocks A100 80GB — volume location is fixed at creation, all future pods for
-  this project must deploy in that same datacenter.
+- A RunPod **Network Volume** (70GB, `strong_lime_opossum_volume`, ID
+  `ugfs4lyysq`, datacenter `CA-MTL-3`) — location is fixed at creation, all
+  future pods must deploy in that same datacenter. (Replaced the original 50GB
+  `azr` volume — see CHANGELOG.md "Pod GPU unavailable → recovery".)
 - `.env` in the repo root with `WANDB_API_KEY=...` (gitignored, never commit it).
 
 ## 1. Deploy a pod
 
-RunPod dashboard → Pods → Deploy → same datacenter as the `azr` volume → GPU:
-A100 PCIe or SXM 80GB (whichever has availability; PCIe/SXM performance
-difference is ~10%, not worth waiting on) → attach the `azr` network volume,
-mount path `/workspace` → template: RunPod PyTorch (any recent CUDA 12.x) →
+RunPod dashboard → Pods → Deploy → same datacenter (`CA-MTL-3`) as the
+`strong_lime_opossum_volume` → GPU: A100 PCIe or SXM 80GB (whichever has
+availability; PCIe/SXM performance difference is ~10%, not worth waiting on) →
+attach the `strong_lime_opossum_volume` network volume, mount path `/workspace`
+→ template: RunPod PyTorch (any recent CUDA 12.x) →
 **enable SSH terminal access**, disable Jupyter → On-Demand (not Spot, for
 reliability during setup) → Deploy.
 

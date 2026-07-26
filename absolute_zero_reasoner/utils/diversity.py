@@ -2,8 +2,8 @@
 
 Used to track whether the proposer's generated tasks collapse into repetitive
 patterns over training (see RUNBOOK.md Phase 0 / mentor's "Figure 1" ask).
-Deliberately dependency-free beyond numpy/scikit-learn (already in requirements.txt)
-so it runs on CPU with no risk to pod GPU memory or disk.
+Only needs numpy/scikit-learn beyond the stdlib (both declared in azr_env.yml),
+runs on CPU, no GPU memory or disk footprint.
 
 evaluate_diversity() is the only function callers should use directly: every
 individual metric is wrapped so a failure on one metric (or one bad batch) never
@@ -144,8 +144,8 @@ def ast_bigram_entropy(snippets):
 
 def _tfidf_matrix(snippets, ngram_range=_TFIDF_NGRAM_RANGE, max_features=4096):
     """Char n-gram TF-IDF feature matrix. Char n-grams (not word-level) reduce sensitivity
-    to variable renaming while staying zero-dependency (scikit-learn only, no embedding
-    model, no GPU). Computed ONCE per batch and shared across the three metrics below --
+    to variable renaming while keeping the only extra dependency to scikit-learn (no
+    embedding model, no GPU). Computed ONCE per batch and shared across the three metrics below --
     do not call this independently per metric, that triples the vectorization cost for
     no benefit.
 

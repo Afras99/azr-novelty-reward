@@ -20,13 +20,10 @@ Branch layout: `master` mirrors official LeapLabTHU repo; all our work lives on 
 - [x] Private mirror on GitHub (`Afras99/azr-novelty-reward`), `upstream` = official repo
 - [x] `scripts/selfplay/coder0.5b.sh` — single-GPU smoke-test config (Qwen2.5-Coder-0.5B)
 - [x] `scripts/selfplay/coder1.5b.sh` — single-GPU baseline config (Qwen2.5-Coder-1.5B)
-- [x] Proposer task-distribution instrumentation (log proposed tasks + diversity metrics
-  to W&B) — implemented in `absolute_zero_reasoner/utils/diversity.py`, 6 metrics across
-  lexical/structural/semantic-proxy axes, logged per problem type under
-  `{problem_type}/diversity/*`. Built, adversarially reviewed (3 independent agents
-  caught 4 real bugs pre-launch), and regression-tested at production batch size — see
-  CHANGELOG.md 2026-07-26 entry for the full bug list and fixes. Not yet verified on an
-  actual pod run (only tested standalone against synthetic data so far).
+- [x] Proposer task-distribution instrumentation — 6 diversity metrics in
+  `absolute_zero_reasoner/utils/diversity.py`, logged per problem type as
+  `{problem_type}/diversity/*`. See CHANGELOG.md 2026-07-26 for the bug list/fixes.
+  Not yet verified on a real pod run (standalone-tested only so far).
 - [ ] Novelty reward (`novelty_reward` config block + embedding distance vs replay buffer)
 
 Note: training cannot run on the Mac (CUDA/flash-attn/vLLM are Linux+NVIDIA only).
@@ -39,26 +36,21 @@ current gotchas, and pod ops. See [CHANGELOG.md](CHANGELOG.md) for the full inci
 history (OOM fixes, wandb bugs, disk-space corruption, GPU-unavailable recovery) —
 this section is the high-level status only.
 
-Network volume: **70GB** (grown from an auto-created 50GB after the original pod's
-GPU hardware became unavailable and a new pod was deployed — see CHANGELOG.md
-"Pod GPU unavailable → recovery"). Originally grown from 50GB→75GB target on the
-*first* volume after a checkpoint-save failure caused by running out of space; the
-current volume is a different one (`strong_lime_opossum_volume`, resized to 70GB)
-since the original pod's hardware was reclaimed by RunPod.
+Network volume: **70GB**, `strong_lime_opossum_volume` (replaced the original 50GB
+`azr` volume after that pod's GPU hardware became unavailable — see CHANGELOG.md
+"Pod GPU unavailable → recovery").
 
-`actor_rollout_ref.rollout.gpu_memory_utilization` raised 0.4 → 0.65 in both scripts
-(0.5B/1.5B leave most of an 80GB card idle at 0.4). **Confirmed safe end-to-end** as
-of the live run below — this was the main open risk (eval codepath + offloaded
-optimizer + raised vLLM memory utilization, all three together, had never been
-exercised in the same step) and it passed cleanly at step 10 (checkpoint save +
-validation both completed, real `val/test_score/*` numbers logged, run continued to
-step 11+ without error).
+`gpu_memory_utilization` raised 0.4 → 0.65 in both scripts — **confirmed safe
+end-to-end**, passed cleanly at step 10 (checkpoint save + validation both
+completed, real `val/test_score/*` logged).
 
-**Current live run (24 Jul 2026):** wandb run `v8qakieb`
-(`research_07/azr`, exp name `azr_coder0.5b_baseline`), `total_epochs=1` (32-step
-smoke run), started 2026-07-24T12:01:17Z, ~370–420s/step (matches the ~384s/step
-estimate used for the budget table below). Monitored via the wandb API from the Mac
-(`.venv` + `WANDB_API_KEY`) rather than pasting pod logs back and forth.
+**Smoke-test history:** run `v8qakieb` (32-step target) crashed at step 23/24 —
+RunPod balance depletion, not a code issue (CHANGELOG.md 2026-07-24). Real
+checkpoint size confirmed: `global_step_20` ≈ 5.6GB (`global_step_10` is a known
+corrupted 979K from the earlier disk-space incident). A follow-up sanity-check run
+(`azr_sanitycheck`, 3 steps, fresh experiment name to avoid resuming stale state)
+is verifying the diversity/milestone/step-0-eval changes on a real pod before the
+full 200-step baseline. Monitored via the wandb API from the Mac.
 
 ## Phase 2 — 0.5B baseline (λ=0)
 
@@ -66,10 +58,7 @@ estimate used for the budget table below). Monitored via the wandb API from the 
 bash scripts/selfplay/coder0.5b.sh trainer.total_epochs=<N>
 ```
 - This IS the control run. Intrinsic rewards all disabled = pure learnability proposer.
-- Diversity instrumentation is now merged (see Phase 0 checklist above) — the collapse
-  of the task distribution over training is Figure 1 of the paper. Still needs one real
-  pod run to confirm the metrics behave sensibly on live proposer output (only tested
-  against synthetic snippets so far) before trusting this baseline's Figure 1 data.
+- Diversity instrumentation merged (Phase 0) — this run's collapse curve is Figure 1.
 - **Pick an explicit step target, don't default to `total_epochs=30`** (a leftover
   from the 3B/paper script that would blow the entire budget on one arm). One
   `epoch` in this dataloader = 32 steps; target ~150–200 steps/arm as a starting
@@ -105,7 +94,7 @@ scale. Not required for the core result.
 
 | Item | Steps/arm | Hours | ~Cost |
 |---|---|---|---|
-| Smoke test (0.5B) | done | ~1 (incl. debugging) | ~$5 |
+| Smoke test (0.5B) | done | several (crash + restart, see CHANGELOG) | more than the original ~$5 estimate |
 | 0.5B baseline λ=0 | ~175 | ~19 | ~$27 |
 | λ=0.25, λ=0.5 runs (2 arms) | ~175 each | ~37 | ~$54 |
 | Optional surface-novelty arm | ~175 | ~19 | ~$27 |
