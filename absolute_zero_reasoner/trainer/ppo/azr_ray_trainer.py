@@ -1471,6 +1471,9 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             run_id=self.config.trainer.wandb_run_id \
                 if self.config.trainer.wandb_run_id is not None else None  # Pass existing run ID
         )
+        # also stored on self so methods outside fit() (e.g. _save_milestone_checkpoint)
+        # can log independently, without threading a logger reference through call sites
+        self.logger = logger
 
         self.global_steps = 0
 
@@ -2173,6 +2176,18 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             f"{len(existing_milestones)} milestones on disk totaling {total_milestone_bytes / 1024 ** 3:.2f} GB",
             "success",
         )
+        if getattr(self, 'logger', None) is not None:
+            try:
+                self.logger.log(
+                    data={
+                        f'milestone/global_step_{self.global_steps}': 1,
+                        'milestone/checkpoint_gb': copy_size / 1024 ** 3,
+                        'milestone/total_milestones_gb': total_milestone_bytes / 1024 ** 3,
+                    },
+                    step=self.global_steps,
+                )
+            except Exception:
+                PrettyPrinter.status("MILESTONE", f"Failed to log milestone event to wandb:\n{traceback.format_exc()}", "warning")
         if total_milestone_bytes >= reserved_headroom_bytes:
             PrettyPrinter.status(
                 "MILESTONE",
