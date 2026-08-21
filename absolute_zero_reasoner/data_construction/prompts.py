@@ -47,6 +47,9 @@ def f(name: str, info: dict):
 'John', {{'age': 20, 'city': 'New York'}}
 ```
 
+### CRITICAL WARNING:
+Your answer MUST contain both a ```python code block defining function `f` and a ```input code block. Do NOT simply state, predict, or copy a literal output/result value as your answer instead of writing code -- an answer without a runnable code snippet is an automatic failure, even if the value you wrote would otherwise be correct.
+
 ### Evaluation Criteria:
 - Executability, your code should be executable given your input
 - Difficulty in predicting the output from your provided input and code snippet. Focus on either algorithmic reasoning or logic complexity. For example, you can define complex data structure classes and operate on them like trees, heaps, stacks, queues, graphs, etc, or use complex control flow, dynamic programming, recursions, divide and conquer, greedy, backtracking, etc
@@ -106,6 +109,9 @@ def f(name: str, info: dict):
 ```input
 'John', {{'age': 20, 'city': 'New York'}}
 ```
+
+### CRITICAL WARNING:
+Your answer MUST contain both a ```python code block defining function `f` and a ```input code block. Do NOT simply state, predict, or copy a literal output/result value as your answer instead of writing code -- an answer without a runnable code snippet is an automatic failure, even if the value you wrote would otherwise be correct.
 
 ### Evaluation Criteria:
 - Executability, your code should be executable given your input
