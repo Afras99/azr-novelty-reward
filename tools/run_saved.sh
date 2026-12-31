@@ -71,7 +71,8 @@ for attempt in 1 2 3 4 5 6; do
   ID=$(cat "$DIR"/logs/*.log 2>/dev/null | grep -o 'runs/[a-z0-9]\{8\}' | tail -1 | cut -d/ -f2)
   echo "attempt $attempt from step $(latest || true), log $LOG" | tee -a "$DIR/logs/supervisor.log"
   # del_local_ckpt_after_load=True deletes the checkpoint it resumes from, so a second crash would lose it.
-  bash "$SCRIPT" trainer.experiment_name="$RUN" trainer.total_training_steps="$STEPS" \
+  # Training runs model-written code, so it does not get the upload token.
+  env -u HF_TOKEN bash "$SCRIPT" trainer.experiment_name="$RUN" trainer.total_training_steps="$STEPS" \
     trainer.default_local_dir="$DIR/checkpoints" trainer.rollout_data_dir="$DIR/outputs" \
     trainer.del_local_ckpt_after_load=False hydra.run.dir="$DIR/hydra" ${ID:+trainer.wandb_run_id=$ID} \
     azr.seed="$SEED" "${ARMS[@]}" "$@" 2>&1 | tee -a "$LOG"

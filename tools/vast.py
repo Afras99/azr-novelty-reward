@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Rent, use and safely delete a Vast.ai GPU for AZR. Guide: VAST.md
 
-  login                          save your API key on this Mac (hidden prompt, never in the repo)
-  check                          test the key, show credit and what is running now
+  check                          test the keys in .env, show credit and what is running now
+  login                          instead of .env: save the Vast key outside the repo, at a hidden prompt
   offers [--max-price 1.2]       list A100 80GB machines, cheapest first. Free
   rent OFFER --go                COSTS MONEY from here until destroy
   setup ID [--commit SHA]        clone the pushed code and build the environment
@@ -22,6 +22,8 @@ import re
 import shlex
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -33,6 +35,19 @@ IMAGE = "vastai/pytorch:2.5.1-cuda-12.4.1"  # has the CUDA 12 compiler flash-att
 QUERY = "gpu_name in [A100_SXM4,A100_PCIE] num_gpus=1 cpu_arch=amd64 gpu_ram>=79 cuda_max_good>=12.4 reliability>0.98 " \
         "direct_port_count>=1 inet_down>=200 disk_space>={disk}"
 NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
+ENV_FILE = Path(os.environ.get("AZR_ENV_FILE") or REPO / ".env")
+KEYS = ("VAST_API_KEY", "HF_TOKEN")
+TOKEN_ON_MACHINE = "/workspace/.hf_token"
+
+
+def load_env(path):
+    """Read our two keys from .env. They win over the shell, which may hold a token for another account."""
+    if not path.is_file():
+        return
+    for line in path.read_text().splitlines():
+        m = re.fullmatch(r"\s*(?:export\s+)?(\w+)\s*=\s*(.*?)\s*", line)
+        if m and m[1] in KEYS and m[2].strip("'\""):
+            os.environ[m[1]] = m[2].strip("'\"")
 
 
 def vast(*args):
@@ -73,11 +88,11 @@ def address(id):
     sys.exit(f"Instance {id} is {i.get('actual_status')}, with no SSH address yet. Try again in a minute.")
 
 
-def ssh(id, command, capture=False):
+def ssh(id, command, capture=False, send=None):
     host, port = address(id)
     return subprocess.run(["ssh", "-i", os.path.expanduser(SSH_KEY), "-p", str(port), "-o", "ConnectTimeout=20",
                            "-o", "StrictHostKeyChecking=accept-new", f"root@{host}", command],
-                          stdout=subprocess.PIPE if capture else None, universal_newlines=True)
+                          stdout=subprocess.PIPE if capture else None, input=send, universal_newlines=True)
 
 
 def login(a):
@@ -91,6 +106,18 @@ def login(a):
     print(f"Saved to {KEY_FILE}, readable only by you. Next: python3 tools/vast.py check")
 
 
+def hf_account():
+    req = urllib.request.Request("https://huggingface.co/api/whoami-v2",
+                                 headers={"User-Agent": "azrdata", "Authorization": "Bearer " + os.environ["HF_TOKEN"]})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)["name"]
+    except urllib.error.HTTPError as e:
+        sys.exit(f"Hugging Face refused HF_TOKEN (HTTP {e.code}). Check it in {ENV_FILE}.")
+    except OSError as e:
+        sys.exit(f"Could not reach Hugging Face: {e}")
+
+
 def check(a):
     user = vast("show", "user")
     print(f"Key works. Credit: ${float(user.get('credit') or 0):.2f}")
@@ -98,6 +125,10 @@ def check(a):
     for i in running:
         print(f"  {i['id']}  {i.get('label') or '-'}  {i.get('gpu_name')}  {i.get('actual_status')}  "
               f"${i['dph_total']:.2f}/h  up {i['duration'] / 3600:.1f} h")
+    if os.environ.get("HF_TOKEN"):
+        print(f"Hugging Face token works. Account: {hf_account()}")
+    else:
+        print("No HF_TOKEN in .env, so --hf will not work.")
     print("Nothing is rented." if not running else "You are paying for the machines above, stopped ones included.")
 
 
@@ -141,11 +172,18 @@ def train(a):
         sys.exit("RUN may only hold letters, digits, dot, dash and underscore")
     log = f"/workspace/runs/{a.run}/logs/launch.log"
     env = {"RUN": a.run, "SETUP": a.setup, "SEED": a.seed, "STEPS": a.steps, "HF_HOME": "/workspace/hf_cache"}
+    token = ""
     if a.hf:
+        if not os.environ.get("HF_TOKEN"):
+            sys.exit(f"--hf needs HF_TOKEN in {ENV_FILE}. Nothing started.")
         env["HF_REPO"] = a.hf
+        # Sent through stdin and deleted once read, so it is in no command line, log or saved file.
+        if ssh(a.id, f"umask 077; cat > {TOKEN_ON_MACHINE}", send=os.environ["HF_TOKEN"]).returncode:
+            sys.exit("Could not send the Hugging Face token. Nothing started.")
+        token = f"export HF_TOKEN=$(cat {TOKEN_ON_MACHINE}) && rm -f {TOKEN_ON_MACHINE} && "
     inner = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items()) + " bash tools/run_saved.sh " \
         + " ".join(map(shlex.quote, a.extra))
-    inner = f"cd /workspace/azr && export PATH=/workspace/env/bin:$PATH && {inner} 2>&1 | tee -a {log}"
+    inner = f"cd /workspace/azr && export PATH=/workspace/env/bin:$PATH && {token}{inner} 2>&1 | tee -a {log}"
     r = ssh(a.id, f"mkdir -p {os.path.dirname(log)}; tmux new-session -d -s {shlex.quote(a.run)} {shlex.quote(inner)} && sleep 20; "
                   f"tail -n 15 {log}; tmux has-session -t {shlex.quote(a.run)}")
     if r.returncode:
@@ -268,6 +306,7 @@ def main():
     cut = argv.index("--") if "--" in argv else len(argv)
     a = p.parse_args(argv[:cut])
     a.extra = argv[cut + 1:]
+    load_env(ENV_FILE)
     globals()[a.cmd](a)
 
 

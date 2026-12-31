@@ -1,8 +1,8 @@
 # Working in this repo
 
 Small-scale Absolute Zero Reasoner (AZR) self-play with Qwen2.5-Coder-0.5B: what the proposer learns depends on
-what the format check reads. Fork of LeapLabTHU/Absolute-Zero-Reasoner. `master` mirrors upstream; our work is on
-`novelty-reward`. **This GitHub repo is public.**
+what the format check reads. Fork of LeapLabTHU/Absolute-Zero-Reasoner. Our work goes into
+`novelty-reward`, then `master`. **This GitHub repo is public.**
 
 | Read | For |
 |---|---|
@@ -23,7 +23,7 @@ Our code: `absolute_zero_reasoner/trainer/ppo/azr_ray_trainer.py` (training loop
 2. Start runs only through `tools/run_saved.sh` (`tools/vast.py train` calls it). It refuses a run with no
    `EXPERIMENTS.md` entry and saves code, settings, seed, packages, every raw output, metrics and checkpoints.
 3. Delete a machine only with `tools/vast.py destroy`. It refuses until every run on it is verified as saved.
-4. Never put a key in the repo, a command line or a chat. `.env` is gitignored.
+4. Never put a key in the repo, a command line or a chat. They go in `.env` (gitignored); copy `.env.example`.
 5. Private notes, drafts and unpublished claims do not go in this repo. Run records live in the private
    `azr-experiment-data` folder next to it.
 6. Compare runs only if they used the same commit apart from setup and seed.

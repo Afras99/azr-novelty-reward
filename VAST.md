@@ -7,13 +7,14 @@
 
 ```bash
 uv tool install vastai==1.15.1        # the official CLI; or: pip install vastai==1.15.1
-python3 tools/vast.py login           # paste the key at the hidden prompt
-python3 tools/vast.py check           # shows credit and anything running
+cp .env.example .env                  # skip if you already have a .env, and add the two lines to it
+chmod 600 .env                        # then put your keys in it with an editor
+python3 tools/vast.py check           # tests both keys, shows credit and anything running
 ```
 
 Create the key on the Keys page of the Vast console. If you restrict it, it needs `instance_read`,
-`instance_write`, `user_read` and `misc`. Leave `billing_write` out. It is saved in `~/.config/vastai/`, outside the
-repo. On the same page add your public SSH key, the `.pub` of `~/.ssh/id_ed25519_personal`, **before** renting: Vast
+`instance_write`, `user_read` and `misc`. Leave `billing_write` out. To keep it outside
+the repo folder, leave it out of `.env` and run `python3 tools/vast.py login`. On the same page add your public SSH key, the `.pub` of `~/.ssh/id_ed25519_personal`, **before** renting: Vast
 puts it on the machine when it is created. For another key, set `AZR_SSH_KEY`.
 
 ## Each run
@@ -45,11 +46,12 @@ python3 tools/vast.py destroy <ID> --go
 training, was never received, or changed since.
 
 **A 200-step run has about 24 GB of checkpoints.** Use `--store` for an external drive, or `--hf <user>/<repo>` for
-a private Hugging Face dataset. Decide which before renting. For Hugging Face, `HF_TOKEN` has to be set on the
-machine too, and its owner could read it, so use a token limited to that one repo.
+a private Hugging Face dataset. Decide which before renting. For Hugging Face, put `HF_TOKEN` in
+`.env` and give `--hf` to both `train` and `receive`. The token is sent to the rented machine for uploading, and that
+machine's owner could read it, so use a fine-grained token limited to that one dataset. The Vast key is never sent.
 
 Same command, same run name, resumes after a crash. Raw outputs, metrics and logs are kept even without W&B, which
-is off unless `WANDB_API_KEY` is set on the machine.
+is off unless `WANDB_API_KEY` is set on the machine. A W&B key in `.env` is not sent.
 
 ## What has and has not been tried
 

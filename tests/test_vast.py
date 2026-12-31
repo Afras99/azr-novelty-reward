@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 CLI = '''#!%s
 import json, os, sys
 a, state = sys.argv[1:], os.environ["STATE"]
+open(state + "/key", "w").write(os.environ.get("VAST_API_KEY", ""))
 open(state + "/calls", "a").write(json.dumps(a) + "\\n")
 gone = os.path.exists(state + "/gone")
 if a[:2] == ["show", "user"]: print(json.dumps({"credit": 5}))
@@ -27,7 +28,7 @@ if a[:2] == ["search", "offers"]:
 if a[:2] == ["create", "instance"]: print(json.dumps({"success": True, "new_contract": 7}))
 if a[:2] == ["destroy", "instance"]: open(state + "/gone", "w")  # the real CLI prints nothing here
 '''
-SSH = '#!/bin/sh\necho "$@" >> "$STATE/ssh"\ncat "$STATE/listing" 2>/dev/null; true\n'
+SSH = '#!/bin/sh\necho "$@" >> "$STATE/ssh"\ncase "$*" in *"cat > "*) cat > "$STATE/sent";; esac\ncat "$STATE/listing" 2>/dev/null; true\n'
 
 
 @pytest.fixture
@@ -44,7 +45,8 @@ def v(tmp_path):
             (tmp_path / "listing").write_text(listing)
         if receipt:
             (tmp_path / "data/runs/fix_s1/receipt.json").write_text(json.dumps(receipt))
-        env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "STATE": str(tmp_path), "AZR_DATA": str(tmp_path / "data")}
+        env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "STATE": str(tmp_path), "AZR_DATA": str(tmp_path / "data"),
+               "AZR_ENV_FILE": str(tmp_path / ".env"), "HF_TOKEN": "", "VAST_API_KEY": "from-shell"}
         r = subprocess.run([sys.executable, ROOT / "tools/vast.py", *map(str, args)], env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, universal_newlines=True)
         return r.returncode, r.stdout
@@ -94,6 +96,23 @@ def test_train_passes_setup_seed_and_extras(v):
     assert code == 0, out
     for x in ("RUN=fix_s1", "SETUP=fix", "SEED=2", "STEPS=200", "a.b=1"):
         assert x in v.ssh()
+
+
+def test_keys_come_from_env_file(v, tmp_path):
+    (tmp_path / ".env").write_text("# note\nWANDB_API_KEY=w\nVAST_API_KEY='vast-secret'\nHF_TOKEN=\n")
+    v("offers")
+    assert (tmp_path / "key").read_text() == "vast-secret"
+
+
+def test_hf_token_is_never_on_a_command_line(v, tmp_path):
+    args = ("train", 7, "fix_s1", "--setup", "fix", "--seed", 1, "--steps", 200, "--hf", "me/azr")
+    code, out = v(*args)
+    assert code and "needs HF_TOKEN" in out and not (tmp_path / "ssh").exists()
+    (tmp_path / ".env").write_text("VAST_API_KEY=vast-secret\nexport HF_TOKEN=hf-secret\n")
+    code, out = v(*args)
+    assert code == 0 and (tmp_path / "sent").read_text() == "hf-secret", out
+    assert "HF_REPO=me/azr" in v.ssh() and "rm -f /workspace/.hf_token" in v.ssh()
+    assert "secret" not in v.ssh() + v.calls() + out
 
 
 def test_smoke_is_named_after_setup_and_commit(v):

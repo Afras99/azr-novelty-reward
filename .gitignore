@@ -75,6 +75,7 @@ dmypy.json
 # Environments
 .env
 .env.*
+!.env.example
 
 # OS generated files
 .DS_Store

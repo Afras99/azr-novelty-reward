@@ -24,10 +24,17 @@ def test_no_keys_in_tracked_files():
     bad = []
     for n in names:
         p = ROOT / n
-        assert not p.name.startswith(".env"), n
+        assert not p.name.startswith(".env") or p.name == ".env.example", n
         if p.is_file() and p.stat().st_size < 2_000_000 and key.search(p.read_text(errors="ignore")):
             bad.append(n)
     assert not bad
+
+
+def test_env_example_is_shared_and_empty_but_env_is_ignored():
+    ignored = lambda n: subprocess.run(["git", "check-ignore", "-q", "--no-index", n], cwd=ROOT).returncode == 0
+    assert ignored(".env") and ignored(".env.local") and not ignored(".env.example")
+    lines = [x for x in (ROOT / ".env.example").read_text().splitlines() if x and not x.startswith("#")]
+    assert lines == ["VAST_API_KEY=", "HF_TOKEN="]
 
 
 def test_every_run_has_the_required_fields_and_a_result():
