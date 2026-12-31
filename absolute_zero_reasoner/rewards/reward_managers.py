@@ -52,7 +52,13 @@ def _has_basic_code_syntax(text: str) -> bool:
     return bool(_GRAD_DEF_RE.search(text) or _GRAD_RETURN_RE.search(text) or _GRAD_ASSIGN_RE.search(text))
 
 
-def _graduated_gen_reward(completion: str, require_input_fence: bool = True, require_output_fence: bool = False) -> float:
+def _after_think(text: str) -> str:
+    """Everything the model wrote after </think>, without the answer tags."""
+    return re.sub(r"</?answer>", "", text.split("</think>")[-1], flags=re.IGNORECASE)
+
+
+def _graduated_gen_reward(completion: str, require_input_fence: bool = True, require_output_fence: bool = False,
+                          check_region: str = "answer") -> float:
     """Partial-credit score in [0, 1) for a gen_code_i/gen_code_o proposer completion that
     failed the binary code_validity gate. Replaces the old flat -1.0 penalty (identical for
     any failure, however close to correct) with graduated credit for structural progress,
@@ -71,7 +77,10 @@ def _graduated_gen_reward(completion: str, require_input_fence: bool = True, req
     per_fence = (0.30 / n_fences_required) if n_fences_required else 0.0
 
     m = _GRAD_THINK_ANSWER_RE.search(completion)
-    answer_body = m.group(2) if m else completion
+    if check_region == "response":
+        answer_body = _after_think(completion)
+    else:
+        answer_body = m.group(2) if m else completion
 
     if not _has_basic_code_syntax(answer_body):
         # No def/return/assignment anywhere -- e.g. a bare literal-value copy of the
@@ -100,7 +109,7 @@ def _graduated_gen_reward(completion: str, require_input_fence: bool = True, req
         try:
             ast.parse(code_snippet)
             score += 0.15
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             pass
 
     return min(score, 0.85)
@@ -141,6 +150,10 @@ class CodeIORewardManager():
         self.debug = debug
         self.extract_code_block = extract_code_block
         self.use_original_code_as_ref = generation_reward_config.use_original_code_as_ref
+        self.partial_credit = generation_reward_config.partial_credit
+        self.check_region = generation_reward_config.check_region
+        if self.check_region not in ("answer", "response"):
+            raise ValueError(f"check_region must be answer or response, not {self.check_region}")
         self.num_inputs = num_inputs
         self.code_f_reward_type = code_f_reward_type
         self.boxed_retry = boxed_retry
@@ -214,6 +227,9 @@ class CodeIORewardManager():
         
         generation = non_special_tokens_sequences_str.split(self.splitter)[1].strip().strip('\"\'')
         extracted_content = extract_answer(generation, self.reward_fn_extraction_type, boxed_retry=self.boxed_retry)
+        if self.check_region == "response" and problem_type in ("gen_code_i", "gen_code_o"):
+            # Read everything after </think>. The tag format itself is still required.
+            extracted_content = _after_think(generation).strip()
         thought = extract_thought(generation)
 
         data_dict = {
@@ -507,12 +523,17 @@ class CodeIORewardManager():
                     else:
                         reward_tensor[i, valid_response_length - 1] = -0.5
                 else:
-                    if problem_type.endswith('code_i') or problem_type.endswith('code_o'):
-                        graduated = _graduated_gen_reward(
-                            data_dicts[i]['generation'],
-                            require_input_fence=True,
-                            require_output_fence=problem_type.endswith('code_o'),
-                        )
+                    if self.partial_credit and problem_type.endswith(('code_i', 'code_o')):
+                        try:
+                            graduated = _graduated_gen_reward(
+                                data_dicts[i]['generation'],
+                                require_input_fence=True,
+                                require_output_fence=problem_type.endswith('code_o'),
+                                check_region=self.check_region,
+                            )
+                        except Exception as e:  # one broken completion must not stop the run
+                            PrettyPrinter.status("REWARD", f"Partial credit failed, scored 0: {e!r}", "warning")
+                            graduated = 0.0
                         reward_tensor[i, valid_response_length - 1] = -1.0 + 0.5 * graduated
                     else:
                         reward_tensor[i, valid_response_length - 1] = -1.0
@@ -765,6 +786,8 @@ class CodeIORewardManager():
 
             # Store generated outputs
             batch = batch.union(output_gen_batch)
+            if getattr(self, 'output_saver', None) is not None:
+                self.output_saver.save(f'{problem_type}_difficulty', self.output_saver.step, batch)
             batched_responses = []
             for b in batch:
                 batch_dict = {

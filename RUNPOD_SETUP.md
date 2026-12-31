@@ -1,5 +1,9 @@
 # RunPod connect + setup — reference for agents
 
+> **Old.** Runs now use Vast.ai, see [VAST.md](VAST.md). The volume named below was deleted. The repo is now public,
+> so a machine can clone it directly. Memory settings below are superseded by `scripts/selfplay/coder0.5b.sh`.
+> Start runs with `tools/run_saved.sh`. The gotchas at the bottom still apply.
+
 This is the battle-tested path for standing up this repo on a fresh RunPod pod and
 launching a self-play run. Written after debugging several real failures (see
 Gotchas at the bottom) — follow this as-is rather than re-deriving it.

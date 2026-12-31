@@ -1,5 +1,9 @@
 # AZR Novelty-Reward — Runbook
 
+> **Old plan, July 2026.** The novelty-reward sweep below was not run from here. Current runs are in
+> [EXPERIMENTS.md](EXPERIMENTS.md) and GPU steps in [VAST.md](VAST.md). Commands below that call
+> `scripts/selfplay/*.sh` directly now stop, because raw outputs would not be saved.
+
 Project: reproduce AZR self-play at small scale, then add an embedding-based novelty
 reward to the proposer and sweep λ. Diversity is the intervention, transfer (held-out
 benchmark gains) is the metric.

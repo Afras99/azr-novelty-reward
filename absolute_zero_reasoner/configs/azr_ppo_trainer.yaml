@@ -203,6 +203,10 @@ actor_rollout_ref:
       # for vllm
       vllm:
 
+        # Keep True. With vLLM 0.8.5 cascade attention damages sampled text when many prompts share a
+        # long prefix, which proposer prompts do (vllm issue 17652, CHANGELOG.md 2026-12-31).
+        disable_cascade_attn: True
+
         # Swap space (in GB) used by inference engine. null uses default (e.g., 4 GB).
         swap_space: null
 
@@ -479,7 +483,7 @@ reward_fn:
   boxed_retry: False
 
 azr:
-  seed: 1
+  seed: 1 # the one seed for a run: data order, reference choice, sampling (utils/seeding.py)
   executor_max_workers: 1
   executor_cleanup_frequency: 1
   problem_types:
@@ -555,6 +559,10 @@ azr:
     extract_code_block: True
     code_f_reward_type: binary # [accuracy, binary]
     generation_reward_config:
+      # These three make the experiment setups; tools/run_saved.sh sets them from SETUP=
+      copy_warning: True # proposer prompt warns against copying a value instead of writing code
+      partial_credit: True # failed gen_code_i/o earn credit per format part; False = flat -1
+      check_region: answer # what the proposer check reads: [answer, response]
       format_reward: True
       reject_multiple_functions: True
       reject_test_input_in_code: False

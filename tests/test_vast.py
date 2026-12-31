@@ -1,0 +1,109 @@
+"""Vast.ai helper, with stand-ins for the CLI and ssh. Nothing is rented and no network is used."""
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+CLI = '''#!%s
+import json, os, sys
+a, state = sys.argv[1:], os.environ["STATE"]
+open(state + "/calls", "a").write(json.dumps(a) + "\\n")
+gone = os.path.exists(state + "/gone")
+if a[:2] == ["show", "user"]: print(json.dumps({"credit": 5}))
+if a[:2] == ["show", "instances"]:
+    one = {"id": 7, "label": "azr", "gpu_name": "A100", "actual_status": "running", "dph_total": 0.94, "duration": 3600,
+           "ssh_host": "h", "ssh_port": 22}
+    print(json.dumps({"instances": [] if gone else [one]}))
+if a[:2] == ["search", "offers"]:
+    o = {"id": 1, "gpu_name": "A100_SXM4", "dph_total": 0.95, "inet_down": 900.0, "reliability": 0.99}
+    print(json.dumps([o, dict(o, id=2, dph_total=9)]))
+if a[:2] == ["create", "instance"]: print(json.dumps({"success": True, "new_contract": 7}))
+if a[:2] == ["destroy", "instance"]: open(state + "/gone", "w")  # the real CLI prints nothing here
+'''
+SSH = '#!/bin/sh\necho "$@" >> "$STATE/ssh"\ncat "$STATE/listing" 2>/dev/null; true\n'
+
+
+@pytest.fixture
+def v(tmp_path):
+    b = tmp_path / "bin"
+    b.mkdir()
+    for name, text in {"vastai": CLI % sys.executable, "ssh": SSH}.items():
+        (b / name).write_text(text)
+        (b / name).chmod(0o755)
+    (tmp_path / "data/runs/fix_s1").mkdir(parents=True)
+
+    def run(*args, listing=None, receipt=None):
+        if listing is not None:
+            (tmp_path / "listing").write_text(listing)
+        if receipt:
+            (tmp_path / "data/runs/fix_s1/receipt.json").write_text(json.dumps(receipt))
+        env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "STATE": str(tmp_path), "AZR_DATA": str(tmp_path / "data")}
+        r = subprocess.run([sys.executable, ROOT / "tools/vast.py", *map(str, args)], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        return r.returncode, r.stdout
+    run.calls = lambda: (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
+    run.ssh = lambda: (tmp_path / "ssh").read_text()
+    return run
+
+
+def test_check_and_offers(v):
+    assert "Credit: $5.00" in v("check")[1]
+    out = v("offers")[1]
+    assert "$0.95/h" in out and "$9.00" not in out
+
+
+def test_rent_needs_go(v):
+    code, out = v("rent", 1)
+    assert code and "Nothing rented" in out and not v.calls()
+    assert "Rented instance 7" in v("rent", 1, "--go")[1]
+
+
+SAFE = {"safe_to_delete": True, "sealed": "T1"}
+
+
+@pytest.mark.parametrize("listing,receipt,why", [
+    ("RUN fix_s1 T1\nEND\n", None, "never received"),
+    ("RUN fix_s1 T1\nEND\n", dict(SAFE, safe_to_delete=False), "not fully saved"),
+    ("RUN fix_s1 T2\nEND\n", SAFE, "changed after"),
+    ("RUN fix_s1 unsealed\nEND\n", SAFE, "changed after"),
+    ("RUN fix_s1 T1\nBUSY\nEND\n", SAFE, "still running"),
+    ("", SAFE, "could not read"),
+])
+def test_destroy_refuses(v, listing, receipt, why):
+    code, out = v("destroy", 7, "--go", listing=listing, receipt=receipt)
+    assert code and "NOT DELETED" in out and why in out and '"destroy"' not in v.calls()
+
+
+def test_destroy_when_saved(v):
+    ok = dict(listing="RUN fix_s1 T1\nEND\n", receipt=SAFE)
+    code, out = v("destroy", 7, **ok)
+    assert code and "Add --go" in out and '"destroy"' not in v.calls()
+    code, out = v("destroy", 7, "--go", **ok)
+    assert code == 0 and "deleted" in out
+
+
+def test_train_passes_setup_seed_and_extras(v):
+    code, out = v("train", 7, "fix_s1", "--setup", "fix", "--seed", 2, "--steps", 200, "--", "a.b=1")
+    assert code == 0, out
+    for x in ("RUN=fix_s1", "SETUP=fix", "SEED=2", "STEPS=200", "a.b=1"):
+        assert x in v.ssh()
+
+
+def test_smoke_is_named_after_setup_and_commit(v):
+    code, out = v("smoke", 7, "--setup", "baseline", listing="abcdef12\n")
+    assert code == 0 and "RUN=smoke_baseline_abcdef12" in v.ssh() and "STEPS=3" in v.ssh(), out
+
+
+def test_login_file_is_private(tmp_path, monkeypatch):
+    import vast
+    monkeypatch.setattr(vast, "KEY_FILE", tmp_path / "vastai/vast_api_key")
+    monkeypatch.setattr(vast.getpass, "getpass", lambda _: " secret \n")
+    vast.login(None)
+    assert vast.KEY_FILE.read_text() == "secret" and stat.S_IMODE(vast.KEY_FILE.stat().st_mode) == 0o600

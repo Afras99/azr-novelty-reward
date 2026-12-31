@@ -1,0 +1,61 @@
+# Running on Vast.ai
+
+`tools/vast.py` does everything from the Mac. Nothing is billed before `rent --go`, and billing goes on until
+`destroy --go`. A **stopped** machine still bills for its disk.
+
+## Once
+
+```bash
+uv tool install vastai==1.15.1        # the official CLI; or: pip install vastai==1.15.1
+python3 tools/vast.py login           # paste the key at the hidden prompt
+python3 tools/vast.py check           # shows credit and anything running
+```
+
+Create the key on the Keys page of the Vast console. If you restrict it, it needs `instance_read`,
+`instance_write`, `user_read` and `misc`. Leave `billing_write` out. It is saved in `~/.config/vastai/`, outside the
+repo. On the same page add your public SSH key, the `.pub` of `~/.ssh/id_ed25519_personal`, **before** renting: Vast
+puts it on the machine when it is created. For another key, set `AZR_SSH_KEY`.
+
+## Each run
+
+1. Add the run to `EXPERIMENTS.md`, commit, push. The machine only gets pushed commits.
+2. Rent, after Afras agrees to the price:
+
+```bash
+python3 tools/vast.py offers
+python3 tools/vast.py rent <OFFER> --go
+python3 tools/vast.py check                       # wait for "running"
+python3 tools/vast.py setup <ID>                  # a few minutes, ends with SETUP_OK
+python3 tools/vast.py smoke <ID> --setup fix      # two real steps; a full run refuses to start without it
+python3 tools/vast.py log <ID> smoke_fix_<commit>
+python3 tools/vast.py train <ID> fix_s1 --setup fix --seed 1 --steps 200
+python3 tools/vast.py log <ID> fix_s1
+```
+
+Seeds can run at the same time on separate machines. Each machine needs its own `setup` and `smoke`.
+
+3. Save, then delete:
+
+```bash
+python3 tools/vast.py receive <ID> fix_s1 --checkpoints --store /Volumes/<drive>/azr
+python3 tools/vast.py destroy <ID> --go
+```
+
+`receive` hashes every file on both sides and must print `SAFE TO DELETE`. `destroy` refuses if a run is still
+training, was never received, or changed since.
+
+**A 200-step run has about 24 GB of checkpoints.** Use `--store` for an external drive, or `--hf <user>/<repo>` for
+a private Hugging Face dataset. Decide which before renting. For Hugging Face, `HF_TOKEN` has to be set on the
+machine too, and its owner could read it, so use a token limited to that one repo.
+
+Same command, same run name, resumes after a crash. Raw outputs, metrics and logs are kept even without W&B, which
+is off unless `WANDB_API_KEY` is set on the machine.
+
+## What has and has not been tried
+
+- Environment steps, memory settings, training, checkpoint reload: ran on a Vast A100 on 31 December 2026.
+- `tools/vast.py`: tested against the real CLI with a stand-in server, and with stand-ins for ssh. **Not yet used
+  with a real account.**
+- Seeds, the sampling check and the smoke gate: tested on CPU. The first smoke run is their first GPU test.
+- The 31 December machine came from Vast's PyTorch template with CUDA 12.4. `IMAGE` in `tools/vast.py` is the
+  matching public image, not confirmed to be the identical build.

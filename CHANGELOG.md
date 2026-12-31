@@ -3,8 +3,66 @@
 Chronological record of real incidents hit while standing up this project, root
 causes, and fixes — so we (or a future agent) don't re-debug the same thing twice.
 Most recent first. For the current high-level project status see
-[RUNBOOK.md](RUNBOOK.md); for the step-by-step pod setup procedure see
-[RUNPOD_SETUP.md](RUNPOD_SETUP.md).
+[EXPERIMENTS.md](EXPERIMENTS.md); for running on a GPU see [VAST.md](VAST.md).
+
+---
+
+## 2026-12-31 — `azr.seed` did nothing, so runs could not be repeated or varied
+
+**Symptom:** none visible; found while preparing seed runs.
+
+**Root cause:** `azr.seed` was never read. Reference and task picks used unseeded `random` and `numpy`. For sampling,
+verl 0.4.1's `FSDPVLLMShardingManager` always loads a generator seeded with `1000 + rank` before each generation, so
+`rollout.seed` has no effect either.
+
+**Fix:** `utils/seeding.py` derives all of them from (`azr.seed`, step), so a resumed or repeated step draws the same
+random numbers. Before, a resume restarted the sampling sequence from the beginning.
+Tests: `tests/test_setups_and_seeds.py`. Not yet run on a GPU.
+
+---
+
+## 2026-12-31 — vLLM cascade attention damages proposer text
+
+**Symptom:** text sampled inside training was noisier than text sampled from the same weights by a separate script.
+
+**Root cause:** vLLM 0.8.5 turns cascade attention on by itself when many running prompts share a long prefix, and it
+computes wrong results ([vllm#17652](https://github.com/vllm-project/vllm/issues/17652)). Proposer prompts share one.
+Solver prompts share too little to trigger it.
+
+**Evidence:** `cascade_check` in [RESULTS.md](RESULTS.md).
+
+**Fix:** `disable_cascade_attn: True` in `configs/azr_ppo_trainer.yaml`, for every script. To override it, use the
+plain key without a leading `+`.
+
+**So it cannot go unnoticed again:** every step compares the sampled tokens with the model's own probabilities and
+stops the run if they disagree (`utils/health.py`). verl's documentation treats a gap of 0.1 between sampling and
+training probabilities as [significant](https://verl.readthedocs.io/en/latest/algo/rollout_corr.html).
+
+---
+
+## 2026-12-22 — Raw outputs were not saved, and one entropy metric is misleading
+
+**Root cause:** this trainer never read `trainer.rollout_data_dir`, so setting it saved nothing. Separately,
+`actor/entropy` is overwritten by each task type in turn, so it only shows the last one, a solver task.
+
+**Fix:** `utils/save_outputs.py` saves every output, and training stops if it cannot. Each task type now logs
+`<task>/entropy`. `scripts/selfplay/*.sh` therefore need `trainer.rollout_data_dir`; `tools/run_saved.sh` sets it.
+
+---
+
+## 2026-11-19 — `MemoryError` from `ast.parse` stops training near step 181
+
+**Root cause:** deeply nested generated code makes `ast.parse` raise `MemoryError`, which the partial-credit code did
+not catch.
+
+**Fix:** catch it, and score 0 if partial credit fails for any reason, with a warning in the log.
+
+Same runs: log-prob micro-batches of 16 and `gpu_memory_utilization=0.65` were lowered to 4 and 0.45 in
+`coder0.5b.sh`. Also, `trainer.del_local_ckpt_after_load=True` deletes the checkpoint it resumes from, so a second
+crash loses it. `run_saved.sh` turns that off.
+
+Two trainer quirks: `total_training_steps=T` trains T-1 steps, and vLLM 0.8.5 makes verl use `vllm_rollout_spmd.py`,
+so a patch to `vllm_rollout.py` does nothing.
 
 ---
 
@@ -182,7 +240,7 @@ as an env var and let `wandb.Api()` / `wandb.init()` (what the training script
 itself calls) read it directly — that path has no such length check.
 
 **Earlier in the same debugging thread:** the *first* key provided
-(`wandb_v1_XesUYdwm8QhcE1NAvi6dv1mf25Y`, 36 chars) was simply too short/wrong — a
+(36 chars) was simply too short/wrong — a
 separate, unrelated issue from the 40-char bug above. Got the correct 86-char key
 and re-verified before hitting the login bug.
 
