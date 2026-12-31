@@ -316,6 +316,7 @@ dependencies:
       - rsa==4.9.1
       - safetensors==0.5.3
       - sandbox-fusion==0.3.7
+      - scikit-learn==1.7.2
       - scipy==1.15.3
       - sentencepiece==0.2.0
       - sentry-sdk==2.29.1

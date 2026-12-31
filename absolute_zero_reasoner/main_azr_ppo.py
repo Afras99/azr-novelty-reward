@@ -26,6 +26,7 @@ from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
 
 from absolute_zero_reasoner.trainer.ppo.azr_ray_trainer import CodeIORayPPOTrainer
 from absolute_zero_reasoner.rewards.reward_managers import CodeIORewardManager
+from absolute_zero_reasoner.utils.seeding import seed_driver, seeded_rollout_worker
 
 
 @hydra.main(config_path='configs', config_name='azr_ppo_trainer', version_base=None)
@@ -67,6 +68,7 @@ class TaskRunner:
     def run(self, config):
         pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
         OmegaConf.resolve(config)
+        seed_driver(config)
 
         if config.trainer.debug:
             import debugpy
@@ -133,7 +135,7 @@ class TaskRunner:
 
         # Map roles to their corresponding remote worker classes.
         role_worker_mapping = {
-            Role.ActorRollout: ray.remote(actor_rollout_cls),
+            Role.ActorRollout: ray.remote(seeded_rollout_worker(actor_rollout_cls)),
             Role.Critic: ray.remote(CriticWorker),
         }
 

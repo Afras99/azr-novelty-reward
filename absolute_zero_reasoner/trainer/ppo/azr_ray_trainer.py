@@ -10,6 +10,8 @@ import gc
 import os
 import pickle
 import ast
+import shutil
+import traceback
 
 import ray
 import torch
@@ -30,6 +32,7 @@ from verl.trainer.ppo.metric_utils import _compute_response_info
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto, DataProto
 
 from absolute_zero_reasoner.utils.tracking import ReasonRLTracking
+from absolute_zero_reasoner.utils.diversity import evaluate_diversity
 from absolute_zero_reasoner.data_construction.constructor import get_gen_code_io_data, get_pred_code_io_data
 from absolute_zero_reasoner.trainer.ppo.reason_rl_ray_trainer import ReasonRLRayPPOTrainer
 from absolute_zero_reasoner.utils.dataset.rl_dataset import RLHFDataset
@@ -38,6 +41,9 @@ from absolute_zero_reasoner.utils.code_utils.python_executor import PythonExecut
 from absolute_zero_reasoner.utils.code_utils.sandboxfusion_executor import SandboxfusionExecutor
 from absolute_zero_reasoner.utils.auxiliary import reflection_keywords
 from absolute_zero_reasoner.utils.logging_utils.stdout import PrettyPrinter
+from absolute_zero_reasoner.utils.save_outputs import OutputSaver
+from absolute_zero_reasoner.utils.health import FIRST, HealthCheck, sampling_gap
+from absolute_zero_reasoner.utils.seeding import StepSeeded, seed_step
 
 
 seed_program = """def f(a):
@@ -680,6 +686,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             'remove_after_return': self.config.azr.reward.generation_reward_config.remove_after_return,
             'remove_input_from_snippet': self.config.azr.reward.generation_reward_config.remove_input_from_snippet,
             'include_references': self.config.azr.reward.generation_reward_config.include_references,
+            'copy_warning': self.config.azr.reward.generation_reward_config.copy_warning,
         }
 
         # Add code_f specific parameters
@@ -804,6 +811,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
     def _compute_batch(self, batch: DataProto, metrics: dict, timing_raw: dict, problem_type: str, executor: PythonExecutor) -> tuple[DataProto, dict]:
         PrettyPrinter.section_header(f"Computing batch for {problem_type}")
+        self.output_saver.step = self.global_steps
         # pop those keys for generation
         gen_batch = batch.pop(batch_keys=['input_ids', 'attention_mask', 'position_ids'])
 
@@ -836,7 +844,17 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             response_masks = batch.batch["response_mask"]
             loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
             entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
-            old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
+            # actor/entropy is overwritten by each task type in turn; the per-type key is the one to plot
+            old_log_prob_metrics = {
+                "actor/entropy": entropy_agg.detach().item(),
+                f"{problem_type}/entropy": entropy_agg.detach().item(),
+            }
+            sample_entropy = (entropys * response_masks).sum(-1) / response_masks.sum(-1).clamp(min=1)
+            # About 0 when the sampled text really comes from this model. See utils/health.py
+            log_probs = old_log_prob.batch["old_log_probs"]
+            head_gap = sampling_gap(log_probs, entropys, response_masks, FIRST)
+            old_log_prob_metrics[f"{problem_type}/sampling_gap"] = head_gap
+            old_log_prob_metrics[f"{problem_type}/sampling_gap_all"] = sampling_gap(log_probs, entropys, response_masks)
             metrics.update(old_log_prob_metrics)
             old_log_prob.batch.pop("entropys")
             batch = batch.union(old_log_prob)
@@ -1014,8 +1032,18 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                         dataset_key, self.global_steps, self._past_epoch_window
                     )
                 )
+                if valid_programs:
+                    try:
+                        snippets = [p.get('snippet') or '' for p in valid_programs]
+                        for name, value in evaluate_diversity(snippets).items():
+                            train_metrics[f'{problem_type}/diversity/{name}'] = value
+                    except Exception:
+                        PrettyPrinter.status("DIVERSITY", f"Diversity metrics failed for {problem_type}:\n{traceback.format_exc()}", "warning")
             metrics.update(train_metrics)
             batch.batch['token_level_scores'] = reward_tensor
+            self.output_saver.save(problem_type, self.global_steps, batch,
+                                   rewards=reward_tensor.sum(-1), entropy=sample_entropy)
+            self.health.update(self.global_steps, problem_type, head_gap, metrics[f"{problem_type}/sampling_gap_all"])  # after saving, so the evidence is kept
 
             if self.config.algorithm.use_kl_in_reward:
                 batch, kl_metrics = apply_kl_penalty(batch,
@@ -1105,6 +1133,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
                     batch = batch.union(output_gen_batch)
+                    self.output_saver.save('seeding', self.global_steps, batch)
 
                     # Store generated outputs
                     output_ids = batch.batch['responses']
@@ -1245,6 +1274,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
                     batch = batch.union(output_gen_batch)
+                    self.output_saver.save('seeding', self.global_steps, batch)
 
                     # Store generated outputs
                     output_ids = batch.batch['responses']
@@ -1461,8 +1491,20 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             run_id=self.config.trainer.wandb_run_id \
                 if self.config.trainer.wandb_run_id is not None else None  # Pass existing run ID
         )
+        # also stored on self so methods outside fit() (e.g. _save_milestone_checkpoint)
+        # can log independently, without threading a logger reference through call sites
+        self.logger = logger
 
         self.global_steps = 0
+
+        self.output_saver = OutputSaver(
+            self.config.trainer.get('rollout_data_dir', None), self.tokenizer,
+            config=OmegaConf.to_container(self.config, resolve=True),
+        )
+        # lets the reward function save the solver samples it draws to estimate task difficulty
+        self.reward_fn.output_saver = self.output_saver
+        self.health = HealthCheck(self.config.trainer.rollout_data_dir)
+        self.actor_rollout_wg = StepSeeded(self.actor_rollout_wg, self.config.azr.seed, lambda: self.global_steps)
 
         # load checkpoint before doing anything
         self._load_checkpoint()
@@ -1481,6 +1523,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                 title="Initial Validation Metrics"
             )
             logger.log(data=val_metrics, step=self.global_steps)
+            self.output_saver.metrics(self.global_steps, val_metrics)
             if self.config.trainer.get('val_only', False):
                 return
 
@@ -1621,6 +1664,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
         while self.global_steps < self.total_training_steps:
             PrettyPrinter.section_header(f"Training Step {self.global_steps}")
+            seed_step(self.config.azr.seed, self.global_steps)
             if self.config.azr.data_selection_strategy.composite_scheduler.enabled:
                 self.scheduler_step()
 
@@ -1867,6 +1911,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                 )
 
                 logger.log(data=metrics, step=self.global_steps)
+                self.output_saver.metrics(self.global_steps, metrics)
 
                 if self.global_steps >= self.config.azr.pretrain_pred_steps:
                     self.pretrain_pred = False
@@ -1887,6 +1932,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                             title="Final Validation Results"
                         )
                         logger.log(data=val_metrics, step=self.global_steps)
+                        self.output_saver.metrics(self.global_steps, val_metrics)
                     if self.config.trainer.save_freq > 0 and \
                             (self.global_steps - 1) % self.config.trainer.save_freq != 0:
                         with marked_timer('save_checkpoint', timing_raw):
@@ -1953,6 +1999,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
             # Store scores
             scores = reward_tensor.sum(-1).cpu().tolist()
+            self.output_saver.save('val', self.global_steps, test_batch, rewards=scores)
             sample_scores.extend(scores)
 
             reward_tensor_lst.append(reward_tensor)
@@ -1988,7 +2035,10 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         datasets_with_types = ray.get(self.dataset_manager.get_all_data_with_type_counters.remote())
 
         # save datasets
-        pickle.dump(datasets_with_types, open(save_dir / 'datasets.pkl', 'wb'))
+        tmp = save_dir / 'datasets.pkl.tmp'
+        with open(tmp, 'wb') as f:
+            pickle.dump(datasets_with_types, f)
+        os.replace(tmp, save_dir / 'datasets.pkl')
         PrettyPrinter.status("SAVE", f"Saved datasets and type counters to {save_dir}", "success")
 
     def _load_datasets(self, save_dir: Path):
@@ -2031,10 +2081,158 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         self.loaded_datasets = True
 
     def _save_checkpoint(self):
-        super()._save_checkpoint()
-        # save datasets
+        # The pool goes first: loading drops entries newer than the checkpoint, so a crash in between loses nothing.
         self._save_datasets(Path(self.config.trainer.default_local_dir) / 'datasets')
+        super()._save_checkpoint()
         PrettyPrinter.status("SAVE", f"Saved checkpoint to {self.config.trainer.default_local_dir}", "success")
+        try:
+            self._save_milestone_checkpoint()
+        except Exception:
+            PrettyPrinter.status("MILESTONE", f"Milestone checkpoint step failed:\n{traceback.format_exc()}", "warning")
+
+    @staticmethod
+    def _dir_size_and_count(path):
+        total_size, total_files = 0, 0
+        for f in path.rglob('*'):
+            if f.is_file():
+                total_size += f.stat().st_size
+                total_files += 1
+        return total_size, total_files
+
+    def _save_milestone_checkpoint(self, interval=50, reserved_headroom_bytes=25 * 1024 ** 3):
+        """Preserve a permanent copy of the checkpoint every `interval` steps, in addition
+        to the rolling latest-only checkpoint verl already manages via
+        trainer.remove_previous_ckpt_in_save=True. The rolling checkpoint gets deleted the
+        next time a save happens (~10 steps later); milestone copies are never touched
+        again by this trainer, so they survive for transfer-vs-time plots and later evals.
+
+        Uses the `_copy` suffix convention already present elsewhere in this repo (see
+        absolute_zero_reasoner/utils/convert2hf.py's global_step_160_copy example).
+
+        Copies to a temp name first, verifies the copy's size/file-count matches the
+        source, and only then atomically renames to the final `_copy` name -- an earlier
+        version copied directly to the final name and used `dst.exists()` as the sole
+        "did this succeed" check, which independent adversarial testing proved wrong via
+        a real disk-full reproduction: shutil.copytree is not atomic, so any interruption
+        (disk-full -- this exact volume has a documented history of exactly that, see
+        CHANGELOG.md's 2026-07-21 disk-space entry; a network blip -- also documented,
+        see the same CHANGELOG's "Network is unreachable" incident; OOM-kill; job
+        preemption) left a partial, corrupted directory that `dst.exists()` treated as a
+        complete, trustworthy milestone forever after, with no way to detect or retry it
+        later. Renaming only after a verified-complete copy means a failure leaves NOTHING
+        at the final name (obviously missing, safe to notice and retry) instead of a
+        silently corrupt one (indistinguishable from a good one until someone tries to
+        load it, possibly much later).
+
+        The size/file-count check also catches (though does not perfectly guard against
+        every case of) a source file being actively rewritten during the copy -- also
+        reproduced in adversarial testing, where shutil.copytree raised no exception at
+        all despite copying a truncated file. This trainer's own checkpoint-save flow
+        completes fully (synchronously) before this method ever runs, so this scenario
+        isn't expected in normal operation here, but the check is cheap insurance against
+        that assumption being wrong.
+
+        Never auto-deletes an existing milestone: the plan is to manually archive all
+        milestones to local storage once the full run completes, so silently evicting one
+        mid-run would work against that. Instead this only WARNS if the running total looks
+        likely to exceed reserved_headroom_bytes, a conservative MANUALLY-SUPPLIED estimate
+        of real remaining space -- NOT something measured via shutil.disk_usage/df, which
+        this project's own CHANGELOG (2026-07-21 disk-space entry) documents as unreliable
+        on this network-volume setup: it reports the shared cluster filesystem's total
+        capacity, not this volume's actual billed quota, and trusting it caused the original
+        step-10 disk-space corruption incident. Adjust reserved_headroom_bytes once real
+        checkpoint size and actual remaining volume headroom are confirmed.
+
+        `interval` silently depends on it dividing evenly into trainer.save_freq's
+        multiples (this method only ever runs when a checkpoint save already happened,
+        which is gated on trainer.save_freq elsewhere) -- logs a one-time warning if that
+        invariant doesn't hold, since otherwise a milestone could silently never fire with
+        no indication anywhere.
+        """
+        save_freq = self.config.trainer.get('save_freq', 0)
+        if save_freq and interval % save_freq != 0 and not getattr(self, '_milestone_interval_warned', False):
+            self._milestone_interval_warned = True
+            PrettyPrinter.status(
+                "MILESTONE",
+                f"interval={interval} is not a multiple of trainer.save_freq={save_freq} -- "
+                f"some milestones may silently never fire since this only runs on steps "
+                f"where a checkpoint save already happened.",
+                "warning",
+            )
+        if interval <= 0 or self.global_steps % interval != 0:
+            return
+        default_local_dir = Path(self.config.trainer.default_local_dir)
+        src = default_local_dir / f'global_step_{self.global_steps}'
+        if not src.exists():
+            PrettyPrinter.status("MILESTONE", f"Expected checkpoint dir {src} not found, skipping milestone copy", "warning")
+            return
+        dst = default_local_dir / f'global_step_{self.global_steps}_copy'
+        if dst.exists():
+            PrettyPrinter.status("MILESTONE", f"{dst} already exists, skipping (already saved)", "info")
+            return
+        # unique per-call temp name (not a fixed one): adversarial testing showed two
+        # concurrent invocations for the same step could otherwise race on a shared
+        # `.tmp` path (one process's copy getting rmtree'd out from under it by the
+        # other's cleanup). A unique name avoids THAT collision, but testing then found
+        # a second, narrower one: both processes can still independently copy and both
+        # reach `rename()`, where the loser fails because POSIX rename can't replace an
+        # already-populated directory. That's still safe (one copy always lands, no
+        # corruption), but it doesn't have anything to do with the current call's own
+        # copy result. So an unhandled rename failure is a genuine unexpected error;
+        # a rename failure where `dst` already exists is just another process/attempt
+        # having won this same milestone in the meantime -- treated as the equivalent
+        # of the earlier `dst.exists()` no-op, not a failure.
+        tmp_dst = default_local_dir / f'global_step_{self.global_steps}_copy.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+        try:
+            shutil.copytree(src, tmp_dst)
+            src_size, src_files = self._dir_size_and_count(src)
+            copy_size, copy_files = self._dir_size_and_count(tmp_dst)
+            if copy_size != src_size or copy_files != src_files:
+                raise RuntimeError(
+                    f"milestone copy verification failed: source has {src_files} files/"
+                    f"{src_size} bytes, copy has {copy_files} files/{copy_size} bytes"
+                )
+            try:
+                tmp_dst.rename(dst)
+            except OSError:
+                if dst.exists():
+                    shutil.rmtree(tmp_dst, ignore_errors=True)
+                    PrettyPrinter.status(
+                        "MILESTONE", f"{dst} was saved by another process/attempt in the meantime, skipping", "info",
+                    )
+                    return
+                raise
+        except Exception:
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+            raise
+        existing_milestones = [p for p in default_local_dir.glob('global_step_*_copy') if p.is_dir()]
+        total_milestone_bytes = sum(self._dir_size_and_count(p)[0] for p in existing_milestones)
+        PrettyPrinter.status(
+            "MILESTONE",
+            f"Saved milestone checkpoint to {dst} ({copy_size / 1024 ** 3:.2f} GB); "
+            f"{len(existing_milestones)} milestones on disk totaling {total_milestone_bytes / 1024 ** 3:.2f} GB",
+            "success",
+        )
+        if getattr(self, 'logger', None) is not None:
+            try:
+                self.logger.log(
+                    data={
+                        f'milestone/global_step_{self.global_steps}': 1,
+                        'milestone/checkpoint_gb': copy_size / 1024 ** 3,
+                        'milestone/total_milestones_gb': total_milestone_bytes / 1024 ** 3,
+                    },
+                    step=self.global_steps,
+                )
+            except Exception:
+                PrettyPrinter.status("MILESTONE", f"Failed to log milestone event to wandb:\n{traceback.format_exc()}", "warning")
+        if total_milestone_bytes >= reserved_headroom_bytes:
+            PrettyPrinter.status(
+                "MILESTONE",
+                f"WARNING: milestone checkpoints now total {total_milestone_bytes / 1024 ** 3:.2f} GB, "
+                f"exceeding the {reserved_headroom_bytes / 1024 ** 3:.2f} GB headroom estimate. "
+                f"Consider archiving an older milestone to local storage and deleting it from the volume.",
+                "warning",
+            )
 
     def _load_checkpoint(self):
         super()._load_checkpoint()

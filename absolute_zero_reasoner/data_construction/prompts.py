@@ -47,7 +47,7 @@ def f(name: str, info: dict):
 'John', {{'age': 20, 'city': 'New York'}}
 ```
 
-### Evaluation Criteria:
+<|COPY_WARNING|>### Evaluation Criteria:
 - Executability, your code should be executable given your input
 - Difficulty in predicting the output from your provided input and code snippet. Focus on either algorithmic reasoning or logic complexity. For example, you can define complex data structure classes and operate on them like trees, heaps, stacks, queues, graphs, etc, or use complex control flow, dynamic programming, recursions, divide and conquer, greedy, backtracking, etc
 - Creativity, the code needs to be sufficiently different from the provided reference snippets
@@ -107,7 +107,7 @@ def f(name: str, info: dict):
 'John', {{'age': 20, 'city': 'New York'}}
 ```
 
-### Evaluation Criteria:
+<|COPY_WARNING|>### Evaluation Criteria:
 - Executability, your code should be executable given your input
 - Difficulty in predicting your ```input``` from 1) your ```python``` code and 2) the deterministic ```output``` that will be obtained from your ```input```. Focus on either algorithmic reasoning or logic complexity. For example, you can define complex data structure classes and operate on them like trees, heaps, stacks, queues, graphs, etc, or use complex control flow, dynamic programming, recursions, divide and conquer, greedy, backtracking, etc
 - Creativity, the code needs to be sufficiently different from the provided reference snippets
@@ -332,6 +332,11 @@ remove_input_from_snippet_prompt = "- Do not have the test input anywhere in the
 
 remove_singleton_variables_prompt = "- All variable declarations must be inside the main function `f` or within functions `f` make calls to. Any variables declared outside of functions will be removed.\n"
 
+copy_warning_prompt = """### CRITICAL WARNING:
+Your answer MUST contain both a ```python code block defining function `f` and a ```input code block. Do NOT simply state, predict, or copy a literal output/result value as your answer instead of writing code -- an answer without a runnable code snippet is an automatic failure, even if the value you wrote would otherwise be correct.
+
+"""
+
 def get_code_problem_generator_prompt(
     problem_type: str,
     reference_snippets: List[Dict[str, str]],
@@ -341,6 +346,7 @@ def get_code_problem_generator_prompt(
     remove_after_return: bool = False,
     num_inputs: int = 10,
     remove_input_from_snippet: bool = False,
+    copy_warning: bool = True,
 ) -> str:
     # assert not (remove_after_return and not remove_input_from_snippet)
     composite_functions = list(composite_functions)
@@ -354,6 +360,8 @@ def get_code_problem_generator_prompt(
             remove_after_return_prompt=(remove_singleton_variables_prompt if remove_after_return else '\n'),
             remove_input_from_snippet_prompt=(remove_input_from_snippet_prompt if remove_input_from_snippet else '')
         ).replace(
+            '<|COPY_WARNING|>', copy_warning_prompt if copy_warning else ''
+        ).replace(
             '<|BANNED_KEYWORDS|>', ', '.join(banned_keywords)
         ) + snippet_string + (
             composite_requirements_prompt.format(
@@ -365,6 +373,8 @@ def get_code_problem_generator_prompt(
         return code_output_prompt.format(
             remove_after_return_prompt=(remove_singleton_variables_prompt if remove_after_return else '\n'),
             remove_input_from_snippet_prompt=(remove_input_from_snippet_prompt if remove_input_from_snippet else '')
+        ).replace(
+            '<|COPY_WARNING|>', copy_warning_prompt if copy_warning else ''
         ).replace(
             '<|BANNED_KEYWORDS|>', ', '.join(banned_keywords)
         ) + snippet_string + (

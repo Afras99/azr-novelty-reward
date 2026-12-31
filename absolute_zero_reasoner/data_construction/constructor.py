@@ -30,6 +30,7 @@ def get_gen_code_io_data(
     num_inputs: int = 10,
     remove_input_from_snippet: bool = False,
     include_references: bool = True,
+    copy_warning: bool = True,
 ):
     return_io_data = []
     if instruction_type.startswith('boxed'):
@@ -85,6 +86,7 @@ def get_gen_code_io_data(
                 remove_after_return=remove_after_return,
                 num_inputs=num_inputs,
                 remove_input_from_snippet=remove_input_from_snippet,
+                copy_warning=copy_warning,
             )
         )
         if len(tokenizer(io_prompt)['input_ids']) <= content_max_length:
