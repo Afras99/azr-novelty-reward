@@ -58,7 +58,9 @@ python -m absolute_zero_reasoner.main_azr_ppo \
     trainer.n_gpus_per_node=1 \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
-    trainer.remove_previous_ckpt_in_save=True \
+    trainer.remove_previous_ckpt_in_save=False \
+    trainer.max_actor_ckpt_to_keep=2 \
+    trainer.max_critic_ckpt_to_keep=2 \
     trainer.del_local_ckpt_after_load=True \
     trainer.test_freq=10 \
     +trainer.val_before_train=True \

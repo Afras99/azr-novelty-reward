@@ -7,6 +7,26 @@ Most recent first. For the current high-level project status see
 
 ---
 
+## 2026-12-31 — Review before the reruns: crashes that would have cost a run
+
+Found by reading and by running failures against stand-ins, not in a real run. Each has a test in `tests/`.
+
+- **A crash while saving restarted training from step 0.** `remove_previous_ckpt_in_save=True` makes verl delete the old
+  checkpoint before writing the new one, and verl starts from scratch without an error if the expected one is gone. Two
+  are kept now, and `azrdata.py resume` picks the newest whole one before every attempt, or stops.
+- **A cut-off final checkpoint counted as saved.** Only file names were checked. Now the files have to be complete.
+- **Odd generated code could still stop training.** `ast.parse` raises `MemoryError` on thousands of nested operators and
+  `ValueError` on null bytes, and `code_utils/checks.py` caught neither. The fix of 19 November covered partial credit
+  only, and its test used code that never raised `MemoryError`. With repeatable seeds the crash would likely repeat.
+- **The task pool was saved after the checkpoint, and not in one piece.** A crash in between lost up to 10 steps of it.
+- **The smoke run could not fail on damaged sampling**, because the check waits for three bad steps and it has two.
+- **Two runs on one machine blocked each other from ever being safe to delete**, and a stopped run could only be deleted
+  by skipping every check.
+- **Deleting trusted an old receipt**, even when the copy on the Mac was gone. The copies are hashed again first.
+- **The package list was empty**: uv environments have no `pip`.
+
+---
+
 ## 2026-12-31 — `azr.seed` did nothing, so runs could not be repeated or varied
 
 **Symptom:** none visible; found while preparing seed runs.

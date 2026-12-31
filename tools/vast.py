@@ -34,7 +34,7 @@ GIT_URL = "https://github.com/Afras99/azr-novelty-reward.git"
 IMAGE = "vastai/pytorch:2.5.1-cuda-12.4.1"  # has the CUDA 12 compiler flash-attn needs
 QUERY = "gpu_name in [A100_SXM4,A100_PCIE] num_gpus=1 cpu_arch=amd64 gpu_ram>=79 cuda_max_good>=12.4 reliability>0.98 " \
         "direct_port_count>=1 inet_down>=200 disk_space>={disk}"
-NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # tmux changes dots
 ENV_FILE = Path(os.environ.get("AZR_ENV_FILE") or REPO / ".env")
 KEYS = ("VAST_API_KEY", "HF_TOKEN")
 TOKEN_ON_MACHINE = "/workspace/.hf_token"
@@ -45,7 +45,7 @@ def load_env(path):
     if not path.is_file():
         return
     for line in path.read_text().splitlines():
-        m = re.fullmatch(r"\s*(?:export\s+)?(\w+)\s*=\s*(.*?)\s*", line)
+        m = re.fullmatch(r"\s*(?:export\s+)?(\w+)\s*=\s*(.*?)\s*(?:\s#.*)?", line)
         if m and m[1] in KEYS and m[2].strip("'\""):
             os.environ[m[1]] = m[2].strip("'\"")
 
@@ -64,7 +64,7 @@ def vast(*args):
     try:
         return json.loads(r.stdout)
     except ValueError:
-        sys.exit(f"vastai {args[0]} {args[1]} did not return JSON:\n{r.stdout.strip()[-1500:]}")
+        sys.exit(f"vastai {args[0]} {args[1]} failed:\n{(r.stderr + r.stdout).strip()[-1500:]}")
 
 
 def rows(data):
@@ -91,7 +91,7 @@ def address(id):
 def ssh(id, command, capture=False, send=None):
     host, port = address(id)
     return subprocess.run(["ssh", "-i", os.path.expanduser(SSH_KEY), "-p", str(port), "-o", "ConnectTimeout=20",
-                           "-o", "StrictHostKeyChecking=accept-new", f"root@{host}", command],
+                           "-o", "StrictHostKeyChecking=accept-new", "-o", f"HostKeyAlias=vast-{id}", f"root@{host}", command],
                           stdout=subprocess.PIPE if capture else None, input=send, universal_newlines=True)
 
 
@@ -169,13 +169,16 @@ def setup(a):
 
 def train(a):
     if not NAME.fullmatch(a.run):
-        sys.exit("RUN may only hold letters, digits, dot, dash and underscore")
+        sys.exit("RUN may only hold letters, digits, dash and underscore")
+    if a.hf and not os.environ.get("HF_TOKEN"):
+        sys.exit(f"--hf needs HF_TOKEN in {ENV_FILE}. Nothing started.")
+    # "=" asks tmux for this exact name; without it fix_s1 also matches fix_s10.
+    if ssh(a.id, f"tmux has-session -t ={a.run} 2>/dev/null").returncode == 0:
+        sys.exit(f"{a.run} is already running there. Follow it with: python3 tools/vast.py log {a.id} {a.run}")
     log = f"/workspace/runs/{a.run}/logs/launch.log"
     env = {"RUN": a.run, "SETUP": a.setup, "SEED": a.seed, "STEPS": a.steps, "HF_HOME": "/workspace/hf_cache"}
     token = ""
     if a.hf:
-        if not os.environ.get("HF_TOKEN"):
-            sys.exit(f"--hf needs HF_TOKEN in {ENV_FILE}. Nothing started.")
         env["HF_REPO"] = a.hf
         # Sent through stdin and deleted once read, so it is in no command line, log or saved file.
         if ssh(a.id, f"umask 077; cat > {TOKEN_ON_MACHINE}", send=os.environ["HF_TOKEN"]).returncode:
@@ -185,7 +188,7 @@ def train(a):
         + " ".join(map(shlex.quote, a.extra))
     inner = f"cd /workspace/azr && export PATH=/workspace/env/bin:$PATH && {token}{inner} 2>&1 | tee -a {log}"
     r = ssh(a.id, f"mkdir -p {os.path.dirname(log)}; tmux new-session -d -s {shlex.quote(a.run)} {shlex.quote(inner)} && sleep 20; "
-                  f"tail -n 15 {log}; tmux has-session -t {shlex.quote(a.run)}")
+                  f"rm -f {TOKEN_ON_MACHINE}; tail -n 15 {log}; tmux has-session -t ={a.run}")
     if r.returncode:
         sys.exit("Training is not running. The lines above say why.")
     print(f"Started. Follow it with: python3 tools/vast.py log {a.id} {a.run}")
@@ -210,7 +213,7 @@ def log(a):
 def receive(a):
     host, port = address(a.id)
     cmd = [sys.executable, str(REPO / "tools/azrdata.py"), "receive", a.run, "--from",
-           f"root@{host}:/workspace/runs/{a.run}", "--port", str(port), "--key", SSH_KEY]
+           f"root@{host}:/workspace/runs/{a.run}", "--port", str(port), "--key", SSH_KEY, "--alias", f"vast-{a.id}"]
     cmd += ["--checkpoints"] if a.checkpoints else []
     cmd += ["--hf", a.hf] if a.hf else []
     cmd += ["--store", a.store] if a.store else []
@@ -226,20 +229,47 @@ pgrep -f '[m]ain_azr_ppo' >/dev/null && echo BUSY; echo END
 """
 
 
-def unsaved(listing):
+def recheck(listing):
+    """Hash the copies again: a receipt says what was true when it was written, and copies can be deleted since.
+    Returns the runs that could not be checked."""
+    failed = []
+    for name in (x.split()[1] for x in listing.split("\n") if x.startswith("RUN ")):
+        try:
+            r = json.loads((DATA / "runs" / name / "receipt.json").read_text())
+        except (OSError, ValueError):
+            continue
+        print(f"Checking the copies of {name} again")
+        receipt = DATA / "runs" / name / "receipt.json"
+        old = receipt.rename(receipt.with_name("receipt.old.json"))  # only a check that finishes writes a new one
+        subprocess.run([sys.executable, str(REPO / "tools/azrdata.py"), "check", name, "--store", str(Path(r["local"]).parent)]
+                       + (["--hf", r["huggingface"]] if r["huggingface"] else []),
+                       env={**os.environ, "AZR_DATA": str(DATA)}, stdout=subprocess.DEVNULL)
+        if receipt.is_file():
+            old.unlink()
+        else:
+            old.rename(receipt)
+            failed.append(f"the copy of {name} is not in {r['local']} any more")
+    return failed
+
+
+def unsaved(listing, incomplete_ok=False):
     """Reasons not to delete the machine, from what is on it and the receipts on this Mac."""
     lines = listing.split("\n")
     if "END" not in lines:
         return ["could not read what is on the machine"]
     why = ["training is still running"] if "BUSY" in lines else []
-    for name, sealed in (x.split()[1:3] for x in lines if x.startswith("RUN ")):
+    here = dict(x.split()[1:3] for x in lines if x.startswith("RUN "))
+    for name, sealed in here.items():
         try:
             receipt = json.loads((DATA / "runs" / name / "receipt.json").read_text())
         except (OSError, ValueError):
             why.append(f"{name} was never received")
             continue
-        if not receipt["safe_to_delete"]:
-            why.append(f"{name} is not fully saved")
+        if not receipt["safe_to_delete"] and not (incomplete_ok and receipt["all_copied"]):
+            why.append(f"{name} is not fully saved" + (". Everything it has is copied, but the run is incomplete: "
+                       "--accept-incomplete allows that" if receipt["all_copied"] else ""))
+        elif set(receipt["other_runs"]) - set(here):
+            why.append(f"runs outside /workspace/runs are on the machine: {sorted(set(receipt['other_runs']) - set(here))}")
         elif receipt["sealed"] != sealed:  # changed since, or another run with the same name
             why.append(f"{name} changed after it was last received")
     return why
@@ -248,7 +278,8 @@ def unsaved(listing):
 def destroy(a):
     if not a.lose_everything:
         r = ssh(a.id, LIST_RUNS, capture=True)
-        why = unsaved(r.stdout or "") if r.returncode == 0 else ["could not connect to the machine"]
+        why = recheck(r.stdout or "") + unsaved(r.stdout or "", a.accept_incomplete) if r.returncode == 0 \
+            else ["could not connect to the machine"]
         if why:
             sys.exit("NOT DELETED:\n" + "\n".join("  " + w for w in why))
         if "RUN " not in r.stdout:
@@ -301,6 +332,7 @@ def main():
     s = sub.add_parser("destroy")
     s.add_argument("id", type=int)
     s.add_argument("--go", action="store_true")
+    s.add_argument("--accept-incomplete", action="store_true", help="for a stopped or failed run whose files are all copied")
     s.add_argument("--lose-everything", action="store_true", help="skip the check for unsaved runs")
     argv = sys.argv[1:]  # everything after -- goes to the trainer
     cut = argv.index("--") if "--" in argv else len(argv)

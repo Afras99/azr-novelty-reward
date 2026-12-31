@@ -28,7 +28,7 @@ if a[:2] == ["search", "offers"]:
 if a[:2] == ["create", "instance"]: print(json.dumps({"success": True, "new_contract": 7}))
 if a[:2] == ["destroy", "instance"]: open(state + "/gone", "w")  # the real CLI prints nothing here
 '''
-SSH = '#!/bin/sh\necho "$@" >> "$STATE/ssh"\ncase "$*" in *"cat > "*) cat > "$STATE/sent";; esac\ncat "$STATE/listing" 2>/dev/null; true\n'
+SSH = '#!/bin/sh\necho "$@" >> "$STATE/ssh"\ncase "$*" in *"cat > "*) cat > "$STATE/sent";; *"tmux has-session"*"2>/dev/null"*) exit ${LIVE:-1};; esac\ncat "$STATE/listing" 2>/dev/null; true\n'
 
 
 @pytest.fixture
@@ -39,11 +39,20 @@ def v(tmp_path):
         (b / name).write_text(text)
         (b / name).chmod(0o755)
     (tmp_path / "data/runs/fix_s1").mkdir(parents=True)
+    store = tmp_path / "data/store/fix_s1"
+    store.mkdir(parents=True)
+    (store / "a").write_text("x")
+    sys.path.insert(0, str(ROOT / "tools"))
+    from azrdata import hashes
+    manifest = {"run": "fix_s1", "sealed": "T1", "gaps": [], "strays": [], "other_runs": [], "volume_checked": True,
+                "files": {"a": hashes(store / "a")}}
 
     def run(*args, listing=None, receipt=None):
         if listing is not None:
             (tmp_path / "listing").write_text(listing)
         if receipt:
+            (store / "MANIFEST.json").write_text(json.dumps(dict(manifest, **receipt.pop("manifest", {}))))
+            receipt = {"safe_to_delete": True, "all_copied": True, "other_runs": [], "huggingface": None, "local": str(store), **receipt}
             (tmp_path / "data/runs/fix_s1/receipt.json").write_text(json.dumps(receipt))
         env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "STATE": str(tmp_path), "AZR_DATA": str(tmp_path / "data"),
                "AZR_ENV_FILE": str(tmp_path / ".env"), "HF_TOKEN": "", "VAST_API_KEY": "from-shell"}
@@ -67,28 +76,62 @@ def test_rent_needs_go(v):
     assert "Rented instance 7" in v("rent", 1, "--go")[1]
 
 
-SAFE = {"safe_to_delete": True, "sealed": "T1"}
+SAFE = {"sealed": "T1"}
+STOPPED = {"sealed": "T1", "manifest": {"gaps": ["stopped by the health check"]}}
 
 
 @pytest.mark.parametrize("listing,receipt,why", [
     ("RUN fix_s1 T1\nEND\n", None, "never received"),
-    ("RUN fix_s1 T1\nEND\n", dict(SAFE, safe_to_delete=False), "not fully saved"),
+    ("RUN fix_s1 T1\nEND\n", STOPPED, "not fully saved"),
     ("RUN fix_s1 T2\nEND\n", SAFE, "changed after"),
     ("RUN fix_s1 unsealed\nEND\n", SAFE, "changed after"),
     ("RUN fix_s1 T1\nBUSY\nEND\n", SAFE, "still running"),
     ("", SAFE, "could not read"),
 ])
 def test_destroy_refuses(v, listing, receipt, why):
-    code, out = v("destroy", 7, "--go", listing=listing, receipt=receipt)
+    code, out = v("destroy", 7, "--go", listing=listing, receipt=receipt and dict(receipt))
     assert code and "NOT DELETED" in out and why in out and '"destroy"' not in v.calls()
 
 
 def test_destroy_when_saved(v):
-    ok = dict(listing="RUN fix_s1 T1\nEND\n", receipt=SAFE)
+    ok = dict(listing="RUN fix_s1 T1\nEND\n", receipt=dict(SAFE))
     code, out = v("destroy", 7, **ok)
     assert code and "Add --go" in out and '"destroy"' not in v.calls()
     code, out = v("destroy", 7, "--go", **ok)
     assert code == 0 and "deleted" in out
+
+
+def test_destroy_notices_a_missing_store_folder(v, tmp_path):
+    import shutil
+    ok = dict(listing="RUN fix_s1 T1\nEND\n", receipt=dict(SAFE))
+    v("destroy", 7, **ok)
+    shutil.rmtree(tmp_path / "data/store")  # or its drive was unplugged
+    code, out = v("destroy", 7, "--go", listing=ok["listing"])
+    assert code and "not in" in out and '"destroy"' not in v.calls(), out
+
+
+def test_destroy_looks_at_the_copies_again(v, tmp_path):
+    ok = dict(listing="RUN fix_s1 T1\nEND\n", receipt=dict(SAFE))
+    (tmp_path / "data/store/fix_s1/a").unlink()  # deleted on the Mac after it was received
+    code, out = v("destroy", 7, "--go", **ok)
+    assert code and "NOT DELETED" in out and '"destroy"' not in v.calls()
+
+
+def test_stopped_run_needs_accept_incomplete_and_real_copies(v, tmp_path):
+    stopped = lambda: dict(listing="RUN fix_s1 T1\nEND\n", receipt=dict(STOPPED, safe_to_delete=False))
+    assert "--accept-incomplete" in v("destroy", 7, "--go", **stopped())[1]
+    (tmp_path / "data/store/fix_s1/a").write_text("y")
+    assert "NOT DELETED" in v("destroy", 7, "--go", "--accept-incomplete", **stopped())[1] and '"destroy"' not in v.calls()
+    (tmp_path / "data/store/fix_s1/a").write_text("x")
+    code, out = v("destroy", 7, "--go", "--accept-incomplete", **stopped())
+    assert code == 0 and "deleted" in out, out
+
+
+def test_live_run_is_not_started_twice(v, tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVE", "0")
+    (tmp_path / ".env").write_text("HF_TOKEN=hf-secret\n")
+    code, out = v("train", 7, "fix_s1", "--setup", "fix", "--seed", 1, "--steps", 200, "--hf", "me/azr")
+    assert code and "already running" in out and not (tmp_path / "sent").exists()
 
 
 def test_train_passes_setup_seed_and_extras(v):
@@ -99,7 +142,7 @@ def test_train_passes_setup_seed_and_extras(v):
 
 
 def test_keys_come_from_env_file(v, tmp_path):
-    (tmp_path / ".env").write_text("# note\nWANDB_API_KEY=w\nVAST_API_KEY='vast-secret'\nHF_TOKEN=\n")
+    (tmp_path / ".env").write_text("# note\nWANDB_API_KEY=w\nVAST_API_KEY='vast-secret'  # note\nHF_TOKEN=\n")
     v("offers")
     assert (tmp_path / "key").read_text() == "vast-secret"
 

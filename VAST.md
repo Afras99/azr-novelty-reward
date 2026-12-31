@@ -46,11 +46,18 @@ python3 tools/vast.py destroy <ID> --go
 training, was never received, or changed since.
 
 **A 200-step run has about 24 GB of checkpoints.** Use `--store` for an external drive, or `--hf <user>/<repo>` for
-a private Hugging Face dataset. Decide which before renting. For Hugging Face, put `HF_TOKEN` in
+a private Hugging Face dataset, and leave out `--checkpoints` if this disk is small. A free Hugging Face account holds
+100 GB of private data, about four runs. Decide which before renting. For Hugging Face, put `HF_TOKEN` in
 `.env` and give `--hf` to both `train` and `receive`. The token is sent to the rented machine for uploading, and that
 machine's owner could read it, so use a fine-grained token limited to that one dataset. The Vast key is never sent.
 
-Same command, same run name, resumes after a crash. Raw outputs, metrics and logs are kept even without W&B, which
+Same command, same run name, resumes after a crash, or retries an upload that did not finish. Nothing tells you when a
+run ends or stops, and the machine bills until you delete it, so look at `log` now and then.
+
+A run that was stopped or failed never becomes `SAFE TO DELETE`. Once `receive` says everything is copied, use
+`destroy <ID> --accept-incomplete --go`. `destroy` always hashes the copies again first.
+
+Raw outputs, metrics and logs are kept even without W&B, which
 is off unless `WANDB_API_KEY` is set on the machine. A W&B key in `.env` is not sent.
 
 ## What has and has not been tried

@@ -157,3 +157,43 @@ def test_same_step_twice_keeps_both(tok, tmp_path):
     assert len(list(tmp_path.glob("*.gz"))) == 2
     s.metrics(1, {"x": np.float64(2.5), "y": torch.tensor(3)})
     assert json.loads((tmp_path / "metrics.jsonl").read_text())["x"] == 2.5
+
+
+def test_pool_file_is_whole_and_verl_loads_what_resume_picks(tmp_path, monkeypatch):
+    """The real pool writer, real torch files and verl's own search for the newest checkpoint."""
+    import pickle
+    import sys
+    from types import SimpleNamespace as NS
+
+    from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
+    sys.path.insert(0, REPO + "/tools")
+    import azrdata
+    home = tmp_path / "checkpoints/x"
+    t = T.CodeIORayPPOTrainer.__new__(T.CodeIORayPPOTrainer)
+    t.dataset_manager = NS(get_all_data_with_type_counters=NS(remote=lambda: {"input": [1]}))
+    monkeypatch.setattr(T.ray, "get", lambda x: x)
+    t._save_datasets(home / "datasets")
+    assert pickle.load(open(home / "datasets/datasets.pkl", "rb")) == {"input": [1]}
+    assert [p.name for p in (home / "datasets").iterdir()] == ["datasets.pkl"]
+    for s in (10, 20):
+        (home / f"global_step_{s}/actor").mkdir(parents=True)
+        for x in ("model", "optim", "extra_state"):
+            torch.save({"w": torch.ones(1000)}, home / f"global_step_{s}/actor/{x}_world_size_1_rank_0.pt")
+        torch.save({}, home / f"global_step_{s}/data.pt")
+    f = home / "global_step_20/actor/optim_world_size_1_rank_0.pt"
+    f.write_bytes(f.read_bytes()[:-30])
+    (home / "latest_checkpointed_iteration.txt").write_text("20")
+    assert azrdata.resume(NS(run_dir=str(tmp_path))) == 0
+    assert find_latest_ckpt_path(str(home)).endswith("global_step_10")
+
+
+def test_launch_script_settings_exist_in_the_config():
+    import re
+    text = open(REPO + "/scripts/selfplay/coder0.5b.sh").read()
+    body = text[text.index("main_azr_ppo"):].replace("\\\n", " ")
+    args = [a.replace("'", "") for a in body.split() if re.match(r"\+?[a-z_]+\.[\w.]+=", a) and "$" not in a]
+    assert len(args) > 80
+    with initialize_config_dir(REPO + "/absolute_zero_reasoner/configs", version_base=None):
+        cfg = compose("azr_ppo_trainer", args)
+    # Two are kept, because verl deletes the oldest before it writes the next one.
+    assert cfg.trainer.max_actor_ckpt_to_keep == 2 and not cfg.trainer.remove_previous_ckpt_in_save

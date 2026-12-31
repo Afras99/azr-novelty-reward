@@ -1043,7 +1043,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             batch.batch['token_level_scores'] = reward_tensor
             self.output_saver.save(problem_type, self.global_steps, batch,
                                    rewards=reward_tensor.sum(-1), entropy=sample_entropy)
-            self.health.update(self.global_steps, problem_type, head_gap)  # after saving, so the evidence is kept
+            self.health.update(self.global_steps, problem_type, head_gap, metrics[f"{problem_type}/sampling_gap_all"])  # after saving, so the evidence is kept
 
             if self.config.algorithm.use_kl_in_reward:
                 batch, kl_metrics = apply_kl_penalty(batch,
@@ -2035,7 +2035,10 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         datasets_with_types = ray.get(self.dataset_manager.get_all_data_with_type_counters.remote())
 
         # save datasets
-        pickle.dump(datasets_with_types, open(save_dir / 'datasets.pkl', 'wb'))
+        tmp = save_dir / 'datasets.pkl.tmp'
+        with open(tmp, 'wb') as f:
+            pickle.dump(datasets_with_types, f)
+        os.replace(tmp, save_dir / 'datasets.pkl')
         PrettyPrinter.status("SAVE", f"Saved datasets and type counters to {save_dir}", "success")
 
     def _load_datasets(self, save_dir: Path):
@@ -2078,9 +2081,9 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         self.loaded_datasets = True
 
     def _save_checkpoint(self):
-        super()._save_checkpoint()
-        # save datasets
+        # The pool goes first: loading drops entries newer than the checkpoint, so a crash in between loses nothing.
         self._save_datasets(Path(self.config.trainer.default_local_dir) / 'datasets')
+        super()._save_checkpoint()
         PrettyPrinter.status("SAVE", f"Saved checkpoint to {self.config.trainer.default_local_dir}", "success")
         try:
             self._save_milestone_checkpoint()

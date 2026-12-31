@@ -24,9 +24,13 @@ Copy this, with the run name in the heading. Status is `proposed`, `approved`, `
 Question: with sampling fixed and one code version, does each setup behave the same way across seeds?
 
 Order: the three `baseline` seeds first, then `fix`, then `whole_response`. Stop and read the results after each
-group. Seeds are matched: seed 1 gives every setup the same reference picks and random numbers at each step.
+group. A seed gives every setup the same random numbers, but the task pools differ after step 1, so the same numbers
+then pick different references. Only the starting point is matched: compare groups of seeds, not pairs.
 
-- `fix` and `whole_response` differ only in what the check reads, so that pair isolates it.
+- `fix` and `whole_response` differ only in what the check reads, so that pair isolates it. That one switch has two
+  effects, both kept as in the original run: code written without `<answer>` tags still gets the failing reward but can
+  enter the task pool, and a valid answer followed by a stray `</think>` fails.
+- "200 steps" is 199 updates: the trainer stops when its counter reaches the total. It is the same for every run.
 - `fix` and `baseline` differ in two things, the prompt warning and partial credit, so a difference between them
   belongs to the combination.
 - About 20 hours and $19 per run at $0.94/h, from the measured 5.8 minutes a step. Nine runs are about $170, plus

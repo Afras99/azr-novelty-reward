@@ -27,7 +27,9 @@ class HealthCheck:
         self.stop_file = Path(out_dir) / "HEALTH_STOP"
         self.limit, self.patience, self.bad = limit, patience, {}
 
-    def update(self, step, kind, gap):
+    def update(self, step, kind, gap, whole=0.0):
+        if not abs(whole) <= self.limit:  # only a warning: long texts were not part of the 31 Dec check
+            print(f"AZR_HEALTH step {step} {kind}: sampling gap over all tokens {whole:.3f}", flush=True)
         ok = math.isfinite(gap) and abs(gap) <= self.limit
         self.bad[kind] = 0 if ok else self.bad.get(kind, 0) + 1
         if not ok:

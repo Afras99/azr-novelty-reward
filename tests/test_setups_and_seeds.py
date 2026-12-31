@@ -34,7 +34,15 @@ def test_check_region_decides_if_code_after_the_tag_counts():
 
 
 def test_deeply_nested_code_does_not_crash():
-    _graduated_gen_reward("<think>x</think><answer>```python\nx = " + "(" * 5000 + ")" * 5000 + "\n```</answer>")
+    _graduated_gen_reward("<think>x</think><answer>```python\nx = " + "-" * 7000 + "1\n```</answer>")
+
+
+@pytest.mark.parametrize("code", ["x = " + "-" * 7000 + "1", "x = 1\0"])
+def test_odd_code_is_rejected_by_the_checker(code):
+    from absolute_zero_reasoner.utils.code_utils.python_executor import PythonExecutor
+    ok, _ = PythonExecutor(timeout_length=5, ast_check=True, max_workers=1).check_all(
+        code="def f(a):\n    " + code + "\n    return a", inputs="1", banned_keywords=["os"], check_determinism=True, imports=[])
+    assert not ok
 
 
 def picks(seed, step):

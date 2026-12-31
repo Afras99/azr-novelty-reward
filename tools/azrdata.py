@@ -4,14 +4,18 @@
 On the pod (run_saved.sh calls these):
   start RUN_DIR --repo DIR --steps N     save code, packages, GPU and seed pools before training
   seal  RUN_DIR [--volume /workspace]    hash every file, and report gaps and files left outside
-  push  RUN_DIR --hf USER/REPO           upload to a private Hugging Face dataset repo
+  push  RUN_DIR --hf USER/REPO [--final]          upload to a private Hugging Face dataset repo
   passed RUN_DIR                         did this run finish with nothing missing
+  resume RUN_DIR                         make sure the newest whole checkpoint is the one training will load
+
+Anywhere:
+  fork OLD_DIR NEW_DIR --step 50         start folder for a new run that continues from a saved checkpoint
 
 On the Mac:
   receive RUN --from root@IP:/workspace/runs/RUN --port P [--hf USER/REPO] [--checkpoints]
   check   RUN [--hf USER/REPO]           re-hash the copies; says SAFE or DO NOT DELETE
   index                                  rebuild INDEX.md
-  compare RUN_DIR RUN_DIR                what differs: setup, seed, code, settings, packages, GPU
+  compare RUN RUN                        what differs: setup, seed, code, settings, packages, GPU
 
 Needs only Python 3.8+. `push` also needs huggingface_hub, which the azr environment has.
 """
@@ -29,18 +33,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 # `receive` runs this file on the pod through stdin, where __file__ does not exist.
 # AZR_DATA is the private azr-experiment-data folder, where receipts and copies go.
-ROOT = Path(os.environ.get("AZR_DATA") or Path(globals().get("__file__", "./x/x")).resolve().parent.parent)
-MANIFEST = "MANIFEST.json"
+HOME = Path(globals().get("__file__", "./x/x")).resolve().parent.parent
+if (HOME / "AGENTS.md").is_file():  # in the public code repo: use the private folder next to it
+    HOME = HOME.parent / "azr-experiment-data"
+ROOT = Path(os.environ.get("AZR_DATA") or HOME)
+MANIFEST, FORK = "MANIFEST.json", "forked_from.json"
 KINDS = [f"{role}_code_{t}" for t in "iof" for role in ("gen", "pred")]
+LATEST = "latest_checkpointed_iteration.txt"
 OUTPUT_NAME = re.compile(r"step(\d+)\.(.+)\.(\d{8}T\d{6})\.(\d+)\.jsonl\.gz$")
+# uv environments have no pip.
+PACKAGES = ("from importlib.metadata import distributions as d; "
+            "print(*sorted({f'{x.metadata[\"Name\"]}=={x.version}' for x in d()}, key=str.lower), sep='\\n')")
+GAP_LIMIT = 0.25  # as in utils/health.py
 SPARE_BYTES = 5 * 1024 ** 3
 # Reinstallable or shared, so not worth reporting as "only on the pod".
 SKIP_ON_VOLUME = {"miniconda3", "hf_cache", ".hf_home", ".uv", "__pycache__", ".git", ".cache", "node_modules", "lost+found"}
-SKIP_FILES = {".env", "env.sh", "miniconda.sh", ".DS_Store"}
+SKIP_FILES = {".env", ".hf_token", "env.sh", "miniconda.sh", ".DS_Store"}
 
 
 def now():
@@ -92,7 +105,7 @@ def start(a):
             p = repo / n
             if p.is_file() and not p.name.startswith(".env") and p.stat().st_size < 5_000_000:
                 tar.add(p, n)
-    for name, cmd in {"pip_freeze.txt": [sys.executable, "-m", "pip", "freeze"], "gpu.txt": ["nvidia-smi"]}.items():
+    for name, cmd in {"pip_freeze.txt": [sys.executable, "-c", PACKAGES], "gpu.txt": ["nvidia-smi"]}.items():
         try:
             code, out = shell(cmd)
         except OSError as e:
@@ -112,6 +125,7 @@ def start(a):
         "run": run.name, "steps": a.steps, "samples_per_step": a.batch, "kinds": KINDS,
         "checkpoint_every": a.checkpoint_every, "val_every": a.val_every, "started": now(),
         "command": a.command, "setup": a.setup, "seed": a.seed,
+        "forked_from": json.loads((run / FORK).read_text()) if (run / FORK).is_file() else None,
     })
     print(f"Snapshot saved to {snap}")
 
@@ -123,21 +137,103 @@ def copy_seeds(repo, dst):
         shutil.copy2(p, dst / p.name)
 
 
+def whole(ckpt):
+    """True if every file verl loads is there and complete. torch.save writes a zip, whose index comes last, so a
+    cut-off file fails this without being read."""
+    files = [list(ckpt.glob(x)) for x in ("actor/model_*.pt", "actor/optim_*.pt", "actor/extra_state_*.pt", "data.pt")]
+    return all(files) and all(zipfile.is_zipfile(p) for group in files for p in group)
+
+
+def checkpoints(run):
+    """(step, folder) of every whole checkpoint, oldest first; the trainer's own folder before its _copy."""
+    found = ((re.fullmatch(r"global_step_(\d+)(_copy)?", d.name), d) for d in run.glob("checkpoints/**/global_step_*"))
+    return sorted((int(m[1]), d) for m, d in found if m and whole(d))
+
+
+def link_tree(src, dst):
+    """Copy a folder without using more disk where the disk allows it. Checkpoint files are never edited in place."""
+    def link(a, b):
+        try:
+            os.link(a, b)
+        except OSError:
+            shutil.copy2(a, b)
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst, copy_function=link)
+
+
+def set_latest(folder, step):
+    tmp = folder / "latest.tmp"
+    tmp.write_text(str(step))
+    os.replace(tmp, folder / LATEST)
+
+
+def resume(a):
+    """Before each attempt. verl starts from step 0 without a word if the checkpoint it expects is gone or cut off."""
+    run = Path(a.run_dir)
+    good = checkpoints(run)
+    marks = list(run.glob(f"checkpoints/**/{LATEST}"))
+    if not good:
+        if marks or list(run.glob("checkpoints/**/global_step_*_copy")):
+            print("STOP: this run saved checkpoints, but none is whole. Not starting again from step 0.")
+            return 1
+        for p in run.glob("checkpoints/**/datasets.pkl"):  # programs from an attempt that never saved a checkpoint
+            p.unlink()
+        return 0
+    step = good[-1][0]
+    src = next(d for s, d in good if s == step)
+    home, dst = src.parent, src.parent / f"global_step_{step}"
+    if src != dst:
+        link_tree(src, dst)
+    for d in home.glob("global_step_*_copy.tmp.*"):  # a crash while a checkpoint was being copied for keeping
+        shutil.rmtree(d)
+    kept = {s for s, d in good if d.name.endswith("_copy")}
+    for s, d in good:
+        if s % 50 == 0 and s not in kept:
+            shutil.rmtree(home / f"global_step_{s}_copy", ignore_errors=True)
+            link_tree(d, home / f"global_step_{s}_copy")
+    for d in home.glob("global_step_*"):  # after a restart verl forgets its older checkpoints, so remove them here
+        m = re.fullmatch(r"global_step_(\d+)", d.name)
+        if m and (not whole(d) or int(m[1]) < step):
+            shutil.rmtree(d)
+    if not (home / LATEST).is_file() or (home / LATEST).read_text().strip() != str(step):
+        print(f"Newest whole checkpoint is step {step}. Training will continue from there.")
+        set_latest(home, step)
+    return 0
+
+
+def fork(a):
+    old, new = Path(a.old), Path(a.new)
+    if new.exists():
+        sys.exit(f"{new} already exists")
+    src = next((d for s, d in checkpoints(old) if s == a.step), None)
+    if not src:
+        sys.exit(f"No whole checkpoint at step {a.step} in {old}. There are: {sorted({s for s, _ in checkpoints(old)})}")
+    home = new / src.parent.relative_to(old)
+    link_tree(src, home / f"global_step_{a.step}")
+    # The pool file holds every program with its step. Training drops those newer than the checkpoint.
+    (home / "datasets").mkdir()
+    shutil.copy2(src.parent / "datasets/datasets.pkl", home / "datasets/datasets.pkl")
+    set_latest(home, a.step)
+    write_json(new / FORK, {"run": old.name, "step": a.step})
+    print(f"{new} is ready. Start it with RUN={new.name} and the setup and seed you want.")
+    return 0
+
+
 def run_files(run, sealed):
-    """Files that belong to the saved run. Rolling checkpoints are skipped when a permanent _copy exists,
-    and always while training is still going, because the trainer deletes them."""
+    """Files that belong to the saved run. The trainer's own checkpoints are skipped while training is still going,
+    because the trainer deletes them, and afterwards when a whole _copy of that step or a later one exists."""
+    kept = max((s for s, d in checkpoints(run) if d.name.endswith("_copy")), default=-1) if sealed else 0
     out = []
     for p in sorted(run.rglob("*")):
         rel = p.relative_to(run)
         if not p.is_file() or p.is_symlink() or p.name.endswith(".tmp") or str(rel) == MANIFEST:
             continue
         skip = False
-        for part_i, part in enumerate(rel.parts):
+        for part in rel.parts:
             if "_copy.tmp." in part:
                 skip = True
             if re.fullmatch(r"global_step_\d+", part):
-                permanent = run.joinpath(*rel.parts[:part_i], part + "_copy")
-                skip = skip or not sealed or permanent.is_dir()
+                skip = skip or not sealed or int(part.split("_")[-1]) <= kept
         if not skip:
             out.append(rel.as_posix())
     return out
@@ -150,6 +246,7 @@ def find_gaps(run):
     except FileNotFoundError:
         return ["expected.json is missing, so completeness cannot be checked"]
     gaps, best = [], {}
+    begin = (exp.get("forked_from") or {}).get("step", 0)  # a forked run has no files before its first step
     for p in (run / "outputs").glob("*.jsonl.gz"):
         m = OUTPUT_NAME.match(p.name)
         if not m:
@@ -164,28 +261,31 @@ def find_gaps(run):
         best[key] = max(best.get(key, 0), rows)
     # The trainer stops as soon as the counter reaches the total, so the last trained step is steps - 1.
     for kind in exp["kinds"]:
-        bad = [s for s in range(1, exp["steps"]) if best.get((s, kind), 0) < exp["samples_per_step"]]
+        bad = [s for s in range(begin + 1, exp["steps"]) if best.get((s, kind), 0) < exp["samples_per_step"]]
         if bad:
             gaps.append(f"raw outputs for {kind}: {len(bad)} steps missing or short (first {bad[:5]})")
-    vals = [s for s in range(0, exp["steps"] + 1, exp["val_every"]) if (s, "val") not in best]
+    vals = [s for s in range(0, exp["steps"] + 1, exp["val_every"]) if s >= begin + bool(begin) and (s, "val") not in best]
     if vals:
         gaps.append(f"validation outputs missing at steps {vals}")
     try:
-        logged = {json.loads(x)["step"] for x in (run / "outputs/metrics.jsonl").read_text().splitlines()}
+        rows = [json.loads(x) for x in (run / "outputs/metrics.jsonl").read_text().splitlines()]
+        logged = {r["step"] for r in rows}
     except (OSError, ValueError, KeyError) as e:
-        logged = set()
+        rows, logged = [], set()
         gaps.append(f"metrics.jsonl cannot be read: {e}")
-    lost = [s for s in range(1, exp["steps"]) if s not in logged]
+    if run.name.startswith("smoke_"):  # too short for the training loop's own check, which waits for 3 steps
+        gaps += [f"sampling is damaged: {k} is {v:.3f} at step {r['step']}, healthy is near 0"
+                 for r in rows for k, v in r.items() if k.endswith("/sampling_gap") and not abs(v) <= GAP_LIMIT]
+    lost = [s for s in range(begin + 1, exp["steps"]) if s not in logged]
     if lost:
         gaps.append(f"metrics missing for {len(lost)} steps (first {lost[:5]})")
     if (run / "outputs/HEALTH_STOP").is_file():
         gaps.append("stopped by the health check: " + (run / "outputs/HEALTH_STOP").read_text().strip())
     want = sorted(set(range(exp["checkpoint_every"], exp["steps"] + 1, exp["checkpoint_every"])) | {exp["steps"]})
-    for s in want:
-        ok = any(list(d.rglob("model_*.pt")) and list(d.rglob("optim_*.pt"))
-                 for n in (f"global_step_{s}_copy", f"global_step_{s}") for d in run.glob(f"checkpoints/**/{n}"))
-        if not ok:
-            gaps.append(f"checkpoint missing at step {s}")
+    have = {s for s, _ in checkpoints(run)}
+    gaps += [f"checkpoint missing or cut off at step {s}" for s in want if s > begin and s not in have]
+    if [p.read_text().strip() for p in run.glob(f"checkpoints/**/{LATEST}")] != [str(exp["steps"])]:
+        gaps.append(f"training did not record a finished checkpoint at step {exp['steps']}")
     for what, pattern in {"task pool": "checkpoints/**/datasets.pkl", "training log": "logs/train.*.log",
                           "resolved config": "outputs/config.*.json", "code snapshot": "snapshot/*/code.tar.gz",
                           "package list": "snapshot/*/pip_freeze.txt",
@@ -224,6 +324,8 @@ def find_strays(volume, run, files):
         for n in names:
             p = base / n
             if n in SKIP_FILES or p.is_symlink() or not p.is_file():
+                continue
+            if n == "launch.log" and base.name == "logs":  # a run that was refused before it started
                 continue
             st = p.stat()
             rel = p.relative_to(repo).as_posix() if repo else None
@@ -299,7 +401,8 @@ def facts(run):
 
 
 def compare(a):
-    x, y = facts(Path(a.first)), facts(Path(a.second))
+    where = lambda r: Path(r) if (Path(r) / "expected.json").is_file() else ROOT / "store" / r
+    x, y = facts(where(a.first)), facts(where(a.second))
     named = re.compile(r"experiment_name|local_dir|data_dir|wandb")  # differ in every run by design
     diff = [k for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k) and not named.search(k)]
     for k in diff:
@@ -326,8 +429,8 @@ def push(a):
     if not api.repo_info(a.hf, repo_type="dataset").private:
         sys.exit(f"{a.hf} is public. Refusing to upload.")
     while True:
-        sealed = (run / MANIFEST).is_file()
-        names = run_files(run, sealed) + ([MANIFEST] if sealed else [])
+        sealed = a.final  # `receive` also seals a run that is still training, so the file list alone says nothing
+        names = run_files(run, sealed) + ([MANIFEST] if sealed and (run / MANIFEST).is_file() else [])
         try:
             api.upload_folder(repo_id=a.hf, repo_type="dataset", folder_path=str(run), path_in_repo=run.name,
                               allow_patterns=names, commit_message=f"{run.name} {now()}")
@@ -401,23 +504,29 @@ def check(a):
     if len(lost) > 20:
         print(f"NO GOOD COPY: and {len(lost) - 20} more")
     report(manifest["gaps"], manifest["strays"], manifest["volume_checked"])
-    unsafe_runs = []
+    waiting = []
     for other in manifest["other_runs"]:
         receipt = ROOT / "runs" / other / "receipt.json"
         if not receipt.is_file() or not json.loads(receipt.read_text())["safe_to_delete"]:
-            unsafe_runs.append(other)
-            print(f"OTHER RUN ON THE SAME VOLUME, NOT SAFE YET: {other}")
-    safe = (bool(places) and not lost and not manifest["gaps"] and not manifest["strays"] and not unsafe_runs
-            and manifest["volume_checked"])
+            waiting.append(other)
+    copied = bool(places) and not lost and not manifest["strays"] and manifest["volume_checked"]
+    safe = copied and not manifest["gaps"]
     counts = {w: sum(w in g for g in places.values()) for w in ("laptop", "huggingface")}
     write_json(ROOT / "runs" / a.run / "receipt.json", {
-        "run": a.run, "checked": now(), "sealed": manifest["sealed"], "safe_to_delete": safe,
+        "run": a.run, "checked": now(), "sealed": manifest["sealed"], "safe_to_delete": safe, "all_copied": copied,
+        "other_runs": manifest["other_runs"],
         "files": len(places), "verified": counts, "no_good_copy": lost, "gaps": manifest["gaps"],
         "strays": manifest["strays"], "huggingface": a.hf, "local": str(local),
     })
     shutil.copy2(local / MANIFEST, ROOT / "runs" / a.run / MANIFEST)
     index(a)
     print(f"{len(places)} files: {counts['laptop']} verified on this laptop, {counts['huggingface']} on Hugging Face")
+    if safe and waiting:
+        print(f"{a.run} IS SAVED, but DO NOT DELETE the machine: {', '.join(waiting)} on it is not saved yet.")
+        return 1
+    if copied and not safe:
+        print("Everything that exists is copied, but the run is not complete. If that is expected, the machine can go "
+              "with: tools/vast.py destroy <ID> --accept-incomplete --go")
     if safe:
         print(f"SAFE TO DELETE the pod copy of {a.run}, as of the seal at {manifest['sealed']}.")
         return 0
@@ -429,6 +538,7 @@ def receive(a):
     m = re.fullmatch(r"([\w.-]+@[\w.-]+):(/.+)", a.source)
     dst = Path(a.store) / a.run
     ssh = ["ssh", "-p", str(a.port)] + (["-i", os.path.expanduser(a.key)] if a.key else [])
+    ssh += ["-o", f"HostKeyAlias={a.alias}", "-o", "StrictHostKeyChecking=accept-new"] if a.alias else []
     host, src = (m[1], m[2].rstrip("/")) if m else (None, a.source.rstrip("/"))
     if Path(src).name != a.run:
         sys.exit(f"The folder {src} is not named {a.run}")
@@ -454,11 +564,8 @@ def receive(a):
     if need + SPARE_BYTES > free:
         sys.exit(f"DO NOT DELETE. Need {gb(need)} plus {gb(SPARE_BYTES)} spare, only {gb(free)} free on this disk.")
     print(f"Copying {gb(need)}")
-    skip = [] if a.checkpoints else ["--exclude=global_step_*"]
-    rolling = {"/".join(r.split("/")[:i + 1]) for r in files for i, part in enumerate(r.split("/"))
-               if re.fullmatch(r"global_step_\d+_copy", part)}
-    skip += [f"--exclude=/{r[:-len('_copy')]}" for r in sorted(rolling)]
-    if subprocess.run(rsync + skip + [prefix, str(dst) + "/"]).returncode:
+    if subprocess.run(rsync + ["--files-from=-", prefix, str(dst) + "/"],
+                      input="".join(r + "\n" for r in sorted(wanted)), universal_newlines=True).returncode:
         print("Copy stopped early. Run the same command again to continue.")
     return check(a)
 
@@ -505,6 +612,7 @@ def main():
     s = sub.add_parser("push")
     s.add_argument("run_dir")
     s.add_argument("--hf", required=True)
+    s.add_argument("--final", action="store_true", help="training is over: include the last checkpoint and file list")
     s.add_argument("--every", type=int, default=0, help="seconds between uploads; 0 uploads once")
     for name in ("receive", "check"):
         s = sub.add_parser(name)
@@ -513,13 +621,18 @@ def main():
         s.add_argument("--store", default=str(ROOT / "store"))
         if name == "receive":
             s.add_argument("--from", dest="source", required=True)
+            s.add_argument("--alias", help="name to remember the machine's SSH key under, as Vast reuses addresses")
             s.add_argument("--port", type=int, default=22)
             s.add_argument("--key", default="~/.ssh/id_ed25519_personal")
             s.add_argument("--volume", default="/workspace")
             s.add_argument("--checkpoints", action="store_true", help="also copy checkpoints to this laptop")
     sub.add_parser("index")
-    s = sub.add_parser("passed")
-    s.add_argument("run_dir")
+    for name in ("passed", "resume"):
+        sub.add_parser(name).add_argument("run_dir")
+    s = sub.add_parser("fork")
+    s.add_argument("old")
+    s.add_argument("new")
+    s.add_argument("--step", type=int, required=True)
     s = sub.add_parser("compare")
     s.add_argument("first")
     s.add_argument("second")

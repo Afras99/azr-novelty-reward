@@ -8,7 +8,7 @@ This is the battle-tested path for standing up this repo on a fresh RunPod pod a
 launching a self-play run. Written after debugging several real failures (see
 Gotchas at the bottom) — follow this as-is rather than re-deriving it.
 
-Repo is **private**. The pod cannot `git clone` it directly. Instead: clone the
+Repo was **private** then; it is public now. The pod cannot `git clone` it directly. Instead: clone the
 public upstream AZR repo on the pod, then push our branch into it from the
 developer's machine over SSH. See "Getting the code onto the pod" below.
 
@@ -79,8 +79,9 @@ opposite of what you want.
 **Tab A (Mac) — copy the secrets file** (has to happen every time the code is
 re-pushed to a *new* pod, since `.env` never goes through git):
 ```bash
-scp -P <PORT> -i ~/.ssh/id_ed25519_personal \
-  ~/personal_projects/azr-novelty-reward/.env root@<POD_IP>:/workspace/azr/.env
+# Never copy the whole .env: it now also holds the Vast.ai key.
+grep '^WANDB_API_KEY=' ~/personal_projects/azr-novelty-reward/.env | \
+  ssh -p <PORT> -i ~/.ssh/id_ed25519_personal root@<POD_IP> 'cat > /workspace/azr/.env'
 ```
 (`scp` uses capital `-P`; `ssh` uses lowercase `-p` — easy to typo.)
 

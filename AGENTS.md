@@ -47,9 +47,12 @@ because GPU kernels and executor timeouts are not exact.
 ## What stops a bad run early
 
 - Before: `run_saved.sh` refuses uncommitted code, an unlogged run name, a changed setup or seed under an old name,
-  and a full run whose setup has not passed a two-step smoke run on that machine at that commit.
+  and a full run (50 steps or more) whose setup has not passed a two-step smoke run on that machine at that commit. The
+  smoke run also fails if either step shows damaged sampling.
 - During: every step logs `<task>/sampling_gap`, which is about 0 when text really comes from the model being trained.
   Above 0.25 for three steps in a row, training stops, keeps the evidence and does not retry (`utils/health.py`).
+  A crash is retried from the newest whole checkpoint. Once a run has saved one, it never starts again from step 0. It stops after two retries without a new
+  checkpoint, and a run that writes nothing for 60 minutes is ended and resumed.
 - After: `seal` lists every missing step, output, checkpoint or log.
 
 ## Tests
@@ -58,7 +61,8 @@ because GPU kernels and executor timeouts are not exact.
 python3 -m pytest -q tests          # no GPU or network; needs pytest, pyyaml, rsync
 ```
 
-Inside the azr environment the same command also runs `test_setups_and_seeds.py`. To check the trainer step itself:
+GitHub runs this too, but skips `test_setups_and_seeds.py` and `test_real_trainer.py`, which need the azr environment.
+Inside it the same command also runs `test_setups_and_seeds.py`. To check the trainer step itself:
 `AZR_REPO=$PWD PYTHONPATH=$PWD python -m pytest -q tests/test_real_trainer.py`. Training needs an A100 80GB.
 
 ## Tracing a problem
@@ -71,9 +75,19 @@ A saved run is `runs/<RUN>/` on the machine and `azr-experiment-data/store/<RUN>
 3. `outputs/step00123.gen_code_i.*.jsonl.gz`: each output with prompt, text, token ids, length, `hit_limit`, reward.
    Read these before trusting an average, and before sampling a checkpoint again.
 4. `logs/train.*.log` and `logs/supervisor.log`: crashes and resumes.
-5. `python3 tools/azrdata.py compare <run A> <run B>`: every setting, package, file and commit that differs.
-6. To find which change caused it, rerun a few steps from the same checkpoint with one setting changed.
-   `cascade_check` in `RESULTS.md` is an example.
+5. `python3 tools/azrdata.py compare <run A> <run B>`: every setting, package, file and commit that differs. Takes run
+   names from `azr-experiment-data/store/`, or folder paths.
+6. To find which change caused it, continue twice from the same saved checkpoint with one setting changed. Checkpoints
+   are kept every 50 steps. On a machine that has the old run in `/workspace/runs`, log both new names in
+   `EXPERIMENTS.md`, then for each:
+
+   ```bash
+   python3 tools/azrdata.py fork /workspace/runs/fix_s1 /workspace/runs/fix_s1_again --step 50
+   RUN=fix_s1_again SETUP=fix SEED=1 STEPS=60 bash tools/run_saved.sh          # plus the changed setting
+   ```
+
+   The pool, weights, optimizer and random numbers are those of step 50. `cascade_check` in `RESULTS.md` compared two
+   settings this way, with a script and a checkpoint that were not kept here, so it cannot be rerun as it was.
 
 When you find a cause, add it to `CHANGELOG.md` with the evidence, and a test in `tests/` if it can come back.
 
