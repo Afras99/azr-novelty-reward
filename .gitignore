@@ -75,6 +75,12 @@ dmypy.json
 # Environments
 .env
 .env.*
+!.env.example
+
+# Run records belong in the private azr-experiment-data folder
+/runs/
+/store/
+/INDEX.md
 
 # OS generated files
 .DS_Store

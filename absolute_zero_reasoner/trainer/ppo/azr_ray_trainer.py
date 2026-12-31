@@ -41,6 +41,9 @@ from absolute_zero_reasoner.utils.code_utils.python_executor import PythonExecut
 from absolute_zero_reasoner.utils.code_utils.sandboxfusion_executor import SandboxfusionExecutor
 from absolute_zero_reasoner.utils.auxiliary import reflection_keywords
 from absolute_zero_reasoner.utils.logging_utils.stdout import PrettyPrinter
+from absolute_zero_reasoner.utils.save_outputs import OutputSaver
+from absolute_zero_reasoner.utils.health import FIRST, HealthCheck, sampling_gap
+from absolute_zero_reasoner.utils.seeding import StepSeeded, seed_step
 
 
 seed_program = """def f(a):
@@ -683,6 +686,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             'remove_after_return': self.config.azr.reward.generation_reward_config.remove_after_return,
             'remove_input_from_snippet': self.config.azr.reward.generation_reward_config.remove_input_from_snippet,
             'include_references': self.config.azr.reward.generation_reward_config.include_references,
+            'copy_warning': self.config.azr.reward.generation_reward_config.copy_warning,
         }
 
         # Add code_f specific parameters
@@ -807,6 +811,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
     def _compute_batch(self, batch: DataProto, metrics: dict, timing_raw: dict, problem_type: str, executor: PythonExecutor) -> tuple[DataProto, dict]:
         PrettyPrinter.section_header(f"Computing batch for {problem_type}")
+        self.output_saver.step = self.global_steps
         # pop those keys for generation
         gen_batch = batch.pop(batch_keys=['input_ids', 'attention_mask', 'position_ids'])
 
@@ -839,7 +844,17 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
             response_masks = batch.batch["response_mask"]
             loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
             entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
-            old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
+            # actor/entropy is overwritten by each task type in turn; the per-type key is the one to plot
+            old_log_prob_metrics = {
+                "actor/entropy": entropy_agg.detach().item(),
+                f"{problem_type}/entropy": entropy_agg.detach().item(),
+            }
+            sample_entropy = (entropys * response_masks).sum(-1) / response_masks.sum(-1).clamp(min=1)
+            # About 0 when the sampled text really comes from this model. See utils/health.py
+            log_probs = old_log_prob.batch["old_log_probs"]
+            head_gap = sampling_gap(log_probs, entropys, response_masks, FIRST)
+            old_log_prob_metrics[f"{problem_type}/sampling_gap"] = head_gap
+            old_log_prob_metrics[f"{problem_type}/sampling_gap_all"] = sampling_gap(log_probs, entropys, response_masks)
             metrics.update(old_log_prob_metrics)
             old_log_prob.batch.pop("entropys")
             batch = batch.union(old_log_prob)
@@ -1026,6 +1041,9 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                         PrettyPrinter.status("DIVERSITY", f"Diversity metrics failed for {problem_type}:\n{traceback.format_exc()}", "warning")
             metrics.update(train_metrics)
             batch.batch['token_level_scores'] = reward_tensor
+            self.output_saver.save(problem_type, self.global_steps, batch,
+                                   rewards=reward_tensor.sum(-1), entropy=sample_entropy)
+            self.health.update(self.global_steps, problem_type, head_gap, metrics[f"{problem_type}/sampling_gap_all"])  # after saving, so the evidence is kept
 
             if self.config.algorithm.use_kl_in_reward:
                 batch, kl_metrics = apply_kl_penalty(batch,
@@ -1115,6 +1133,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
                     batch = batch.union(output_gen_batch)
+                    self.output_saver.save('seeding', self.global_steps, batch)
 
                     # Store generated outputs
                     output_ids = batch.batch['responses']
@@ -1255,6 +1274,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
                     batch = batch.union(output_gen_batch)
+                    self.output_saver.save('seeding', self.global_steps, batch)
 
                     # Store generated outputs
                     output_ids = batch.batch['responses']
@@ -1477,6 +1497,15 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
         self.global_steps = 0
 
+        self.output_saver = OutputSaver(
+            self.config.trainer.get('rollout_data_dir', None), self.tokenizer,
+            config=OmegaConf.to_container(self.config, resolve=True),
+        )
+        # lets the reward function save the solver samples it draws to estimate task difficulty
+        self.reward_fn.output_saver = self.output_saver
+        self.health = HealthCheck(self.config.trainer.rollout_data_dir)
+        self.actor_rollout_wg = StepSeeded(self.actor_rollout_wg, self.config.azr.seed, lambda: self.global_steps)
+
         # load checkpoint before doing anything
         self._load_checkpoint()
 
@@ -1494,6 +1523,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                 title="Initial Validation Metrics"
             )
             logger.log(data=val_metrics, step=self.global_steps)
+            self.output_saver.metrics(self.global_steps, val_metrics)
             if self.config.trainer.get('val_only', False):
                 return
 
@@ -1634,6 +1664,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
         while self.global_steps < self.total_training_steps:
             PrettyPrinter.section_header(f"Training Step {self.global_steps}")
+            seed_step(self.config.azr.seed, self.global_steps)
             if self.config.azr.data_selection_strategy.composite_scheduler.enabled:
                 self.scheduler_step()
 
@@ -1880,6 +1911,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                 )
 
                 logger.log(data=metrics, step=self.global_steps)
+                self.output_saver.metrics(self.global_steps, metrics)
 
                 if self.global_steps >= self.config.azr.pretrain_pred_steps:
                     self.pretrain_pred = False
@@ -1900,6 +1932,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
                             title="Final Validation Results"
                         )
                         logger.log(data=val_metrics, step=self.global_steps)
+                        self.output_saver.metrics(self.global_steps, val_metrics)
                     if self.config.trainer.save_freq > 0 and \
                             (self.global_steps - 1) % self.config.trainer.save_freq != 0:
                         with marked_timer('save_checkpoint', timing_raw):
@@ -1966,6 +1999,7 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
 
             # Store scores
             scores = reward_tensor.sum(-1).cpu().tolist()
+            self.output_saver.save('val', self.global_steps, test_batch, rewards=scores)
             sample_scores.extend(scores)
 
             reward_tensor_lst.append(reward_tensor)
@@ -2001,7 +2035,10 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         datasets_with_types = ray.get(self.dataset_manager.get_all_data_with_type_counters.remote())
 
         # save datasets
-        pickle.dump(datasets_with_types, open(save_dir / 'datasets.pkl', 'wb'))
+        tmp = save_dir / 'datasets.pkl.tmp'
+        with open(tmp, 'wb') as f:
+            pickle.dump(datasets_with_types, f)
+        os.replace(tmp, save_dir / 'datasets.pkl')
         PrettyPrinter.status("SAVE", f"Saved datasets and type counters to {save_dir}", "success")
 
     def _load_datasets(self, save_dir: Path):
@@ -2044,9 +2081,9 @@ class CodeIORayPPOTrainer(ReasonRLRayPPOTrainer):
         self.loaded_datasets = True
 
     def _save_checkpoint(self):
-        super()._save_checkpoint()
-        # save datasets
+        # The pool goes first: loading drops entries newer than the checkpoint, so a crash in between loses nothing.
         self._save_datasets(Path(self.config.trainer.default_local_dir) / 'datasets')
+        super()._save_checkpoint()
         PrettyPrinter.status("SAVE", f"Saved checkpoint to {self.config.trainer.default_local_dir}", "success")
         try:
             self._save_milestone_checkpoint()

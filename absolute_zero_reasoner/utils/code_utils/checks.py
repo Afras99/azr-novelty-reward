@@ -3,6 +3,9 @@ import ast
 import re
 from typing import List
 
+# ast.parse raises all of these on odd model output: null bytes, thousands of nested operators.
+PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
+
 
 def check_determinism(code: str, inputs: str, executor, prev_output: str = None, n_runs: int = 1):
     """expects an executor that outputs string output and status"""
@@ -52,7 +55,7 @@ def contains_banned_imports(code: str, banned_keywords: List[str], banned_keywor
                     return True
 
         return False
-    except SyntaxError:
+    except PARSE_ERRORS:
         # Fallback to simple check if AST parsing fails
         return any(re.search(rf'\b{re.escape(banned)}\b', code) for banned in banned_keywords)
 
@@ -60,7 +63,7 @@ def contains_banned_imports(code: str, banned_keywords: List[str], banned_keywor
 def check_no_definitions(code: str, composite_functions: List[str]) -> bool:
     try:
         tree = ast.parse(code)
-    except SyntaxError:
+    except PARSE_ERRORS:
         return False
     
     for node in tree.body:
@@ -74,7 +77,7 @@ def check_composite_function(code: str, composite_functions: List[str]) -> bool:
 
     try:
         tree = ast.parse(code)
-    except SyntaxError:
+    except PARSE_ERRORS:
         return False
     
     f_def = None

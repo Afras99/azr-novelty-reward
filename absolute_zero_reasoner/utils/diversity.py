@@ -124,7 +124,7 @@ def ast_bigram_entropy(snippets):
     for code in snippets:
         try:
             tree = ast.parse(code)
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             continue
         bigram_counts = Counter()
         for parent in ast.walk(tree):

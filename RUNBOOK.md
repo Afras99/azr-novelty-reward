@@ -1,5 +1,9 @@
 # AZR Novelty-Reward — Runbook
 
+> **Old plan, July 2026.** The novelty-reward sweep below was not run from here. Current runs are in
+> [EXPERIMENTS.md](EXPERIMENTS.md) and GPU steps in [VAST.md](VAST.md). Commands below that call
+> `scripts/selfplay/*.sh` directly now stop, because raw outputs would not be saved.
+
 Project: reproduce AZR self-play at small scale, then add an embedding-based novelty
 reward to the proposer and sweep λ. Diversity is the intervention, transfer (held-out
 benchmark gains) is the metric.
@@ -13,11 +17,11 @@ larger model's memory-bandwidth cost). Too few steps at 1.5B to see a real train
 signal. 1.5B is reserved for a single confirmation run on the best-performing λ, only
 if budget remains after the 0.5B sweep.
 
-Branch layout: `master` mirrors official LeapLabTHU repo; all our work lives on `novelty-reward`.
+Branch layout then: `master` mirrored the official LeapLabTHU repo; all our work lived on `novelty-reward`.
 
 ## Phase 0 — Local (no GPU) ✅ / in progress
 
-- [x] Private mirror on GitHub (`Afras99/azr-novelty-reward`), `upstream` = official repo
+- [x] Mirror on GitHub (private then, public now) (`Afras99/azr-novelty-reward`), `upstream` = official repo
 - [x] `scripts/selfplay/coder0.5b.sh` — single-GPU smoke-test config (Qwen2.5-Coder-0.5B)
 - [x] `scripts/selfplay/coder1.5b.sh` — single-GPU baseline config (Qwen2.5-Coder-1.5B)
 - [x] Proposer task-distribution instrumentation — 6 diversity metrics in
